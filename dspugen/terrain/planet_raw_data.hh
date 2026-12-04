@@ -2,22 +2,35 @@
 
 #include "unity_math.hh"
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace dspugen::terrain {
 
+class TerrainEvaluator;
+
 class PlanetRawData {
 public:
+    struct SharedGrid {
+        int precision = 0;
+        std::vector<Vector3> vertices;
+        std::vector<int> indexMap;
+    };
+
     explicit PlanetRawData(int precision);
+    ~PlanetRawData();
+    PlanetRawData(PlanetRawData &&) noexcept;
+    PlanetRawData &operator=(PlanetRawData &&) noexcept;
+    PlanetRawData(const PlanetRawData &) = delete;
+    PlanetRawData &operator=(const PlanetRawData &) = delete;
 
     [[nodiscard]] int precision() const { return precisionValue; }
     // Unity exposes this as a precision-derived property, not the current
     // backing-array length. Keep it stable even while a caller fills a buffer.
-    [[nodiscard]] int dataLength() const {
-        return (precisionValue + 1) * (precisionValue + 1) * 4;
-    }
-    [[nodiscard]] int stride() const { return (precisionValue + 1) * 2; }
+    [[nodiscard]] int dataLength() const { return dataLengthValue; }
+    [[nodiscard]] int stride() const { return strideValue; }
     [[nodiscard]] int substride() const { return precisionValue + 1; }
 
     // Supplies a vertex grid captured from the running game for one precision.
@@ -30,15 +43,15 @@ public:
     static bool installVertexGrid(int precision, const std::vector<Vector3> &vertices);
     [[nodiscard]] static bool hasVertexGrid(int precision);
 
-    // Fills the vertex grid and index map, reusing a thread-local per-precision
-    // copy the way the reference reuses its verts200/indexMap200 arrays.
+    // Attaches the shared read-only vertex grid and index map for this
+    // precision, building them once per process on first request.
     void calcVerts();
     // Clears the per-planet buffers, leaving the precision-derived vertex grid
     // and index map in place so one instance can be reused across planets.
     void clearTerrain();
 
-    [[nodiscard]] const std::vector<Vector3> &vertices() const { return vertexData; }
-    [[nodiscard]] std::vector<Vector3> &vertices() { return vertexData; }
+    [[nodiscard]] const std::vector<Vector3> &vertices() const;
+    [[nodiscard]] std::vector<Vector3> &vertices();
     [[nodiscard]] const std::vector<std::uint16_t> &heightData() const { return heightValues; }
     [[nodiscard]] std::vector<std::uint16_t> &heightData() { return heightValues; }
     [[nodiscard]] const std::vector<std::uint8_t> &biomoData() const { return biomoValues; }
@@ -59,27 +72,28 @@ public:
     void eraseVegetableAtPoint(Vector3) {}
 
 private:
-    void calcVertsUncached();
-    void rebuildIndexMap();
     void ensureLazyHeights(const int *indices, std::size_t count);
     [[nodiscard]] int trans(float value, int precision) const;
 
     int precisionValue;
+    int dataLengthValue;
+    int strideValue;
     int indexMapPrecision;
     int indexMapFaceStride;
     int indexMapCornerStride;
+    float queryIndexRadiusSquared;
+    float queryHeightRadius;
+    float queryHeightRadiusSquared;
     std::vector<std::uint16_t> heightValues;
     std::vector<std::uint8_t> biomoValues;
-    std::vector<Vector3> vertexData;
-    std::vector<int> indexMap;
+    std::shared_ptr<const SharedGrid> sharedGrid;
+    std::vector<Vector3> ownedVertexData;
+    const Vector3 *vertexPtr = nullptr;
+    const int *indexMapPtr = nullptr;
     std::vector<std::uint32_t> heightGeneration;
     std::uint32_t currentHeightGeneration = 0;
+    std::unique_ptr<TerrainEvaluator> lazyEvaluator;
     bool lazyTerrainActive = false;
-    int lazyAlgorithmId = 0;
-    int lazySeed = 0;
-    float lazyRadius = 0.0f;
-    double lazyModX = 0.0;
-    double lazyModY = 0.0;
 };
 
 }

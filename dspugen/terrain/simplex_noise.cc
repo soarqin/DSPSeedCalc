@@ -5,33 +5,61 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define DSP_HAS_SSE2 1
+#endif
 
 namespace dspugen::terrain {
 
 namespace {
 
+inline double zeroIfNegative(double testValue, double contrib) {
+#if defined(DSP_HAS_SSE2)
+    // Exact equivalent of `(testValue < 0.0) ? 0.0 : contrib` with zero
+    // branches: when testValue < 0.0, mask is all-ones and andnot yields +0.0.
+    const __m128d t = _mm_set_sd(testValue);
+    const __m128d zero = _mm_setzero_pd();
+    const __m128d mask = _mm_cmplt_sd(t, zero);
+    return _mm_cvtsd_f64(_mm_andnot_pd(mask, _mm_set_sd(contrib)));
+#else
+    return (testValue < 0.0) ? 0.0 : contrib;
+#endif
+}
+
+// Branchless floor for finite coordinates in int range (used in 3D noise
+// where coordinates are 50/50 positive/negative around the origin).
+inline int fastFloorBranchless(double value) {
+    const int i = static_cast<int>(value);
+    const int adjust = (value < static_cast<double>(i)) ? 1 : 0;
+    return i - adjust;
+}
+
 const double F2 = 0.5 * (std::sqrt(3.0) - 1.0);
 const double G2 = (3.0 - std::sqrt(3.0)) / 6.0;
-const double F3 = 1.0 / 3.0;
-const double G3 = 1.0 / 6.0;
+constexpr double F3 = 1.0 / 3.0;
+constexpr double G3 = 1.0 / 6.0;
+constexpr double G3_2 = 2.0 * G3;
+constexpr double G3_3 = 3.0 * G3;
 const double F4 = (std::sqrt(5.0) - 1.0) / 4.0;
 const double G4 = (5.0 - std::sqrt(5.0)) / 20.0;
 
 }
 
-const std::array<SimplexNoise::Grad, 12> SimplexNoise::grad3 = {{
-    {1.0, 1.0, 0.0, 0.0},
-    {-1.0, 1.0, 0.0, 0.0},
-    {1.0, -1.0, 0.0, 0.0},
-    {-1.0, -1.0, 0.0, 0.0},
-    {1.0, 0.0, 1.0, 0.0},
-    {-1.0, 0.0, 1.0, 0.0},
-    {1.0, 0.0, -1.0, 0.0},
-    {-1.0, 0.0, -1.0, 0.0},
-    {0.0, 1.0, 1.0, 0.0},
-    {0.0, -1.0, 1.0, 0.0},
-    {0.0, 1.0, -1.0, 0.0},
-    {0.0, -1.0, -1.0, 0.0},
+const std::array<SimplexNoise::Grad3, 12> SimplexNoise::grad3 = {{
+    {1.0, 1.0, 0.0},
+    {-1.0, 1.0, 0.0},
+    {1.0, -1.0, 0.0},
+    {-1.0, -1.0, 0.0},
+    {1.0, 0.0, 1.0},
+    {-1.0, 0.0, 1.0},
+    {1.0, 0.0, -1.0},
+    {-1.0, 0.0, -1.0},
+    {0.0, 1.0, 1.0},
+    {0.0, -1.0, 1.0},
+    {0.0, 1.0, -1.0},
+    {0.0, -1.0, -1.0},
 }};
 
 const std::array<SimplexNoise::Grad, 32> SimplexNoise::grad4 = {{
@@ -69,7 +97,7 @@ const std::array<SimplexNoise::Grad, 32> SimplexNoise::grad4 = {{
     {-1.0, -1.0, -1.0, 0.0},
 }};
 
-const std::array<std::int16_t, 256> SimplexNoise::p = {{
+const std::array<std::uint8_t, 256> SimplexNoise::p = {{
     151, 160, 137, 91, 90, 15, 131, 13, 201, 95,
     96, 53, 194, 233, 7, 225, 140, 36, 103, 30,
     69, 142, 8, 99, 37, 240, 21, 10, 23, 190,
@@ -103,11 +131,11 @@ int SimplexNoise::fastFloor(double value) {
     return value < static_cast<double>(result) ? result - 1 : result;
 }
 
-double SimplexNoise::dot(const Grad &gradient, double x, double y) {
+double SimplexNoise::dot(const Grad3 &gradient, double x, double y) {
     return gradient.x * x + gradient.y * y;
 }
 
-double SimplexNoise::dot(const Grad &gradient, double x, double y, double z) {
+double SimplexNoise::dot(const Grad3 &gradient, double x, double y, double z) {
     return gradient.x * x + gradient.y * y + gradient.z * z;
 }
 
@@ -124,24 +152,27 @@ SimplexNoise::SimplexNoise(int seed) {
     initMember(seed);
 }
 
+void SimplexNoise::init(int seed) {
+    initMember(seed);
+}
+
 void SimplexNoise::initMember() {
-    for (int i = 0; i < 512; ++i) {
-        perm[static_cast<std::size_t>(i)] = p[static_cast<std::size_t>(i & 0xff)];
-        permMod12[static_cast<std::size_t>(i)] =
-            static_cast<std::int16_t>(perm[static_cast<std::size_t>(i)] % 12);
+    for (int i = 0; i < 256; ++i) {
+        const auto value = p[static_cast<std::size_t>(i)];
+        const auto mod12 = static_cast<std::uint8_t>(value % 12);
+        perm[static_cast<std::size_t>(i)] = value;
+        perm[static_cast<std::size_t>(i + 256)] = value;
+        permMod12[static_cast<std::size_t>(i)] = mod12;
+        permMod12[static_cast<std::size_t>(i + 256)] = mod12;
     }
 }
 
 void SimplexNoise::initMember(int seed) {
-    // Lazy terrain sampling enters the same algorithm many times for one
-    // planet.  The shuffled permutation is a pure function of seed, so retain
-    // enough per-thread entries for every simultaneously live noise object and
-    // copy the exact arrays instead of replaying 256 Random calls per query.
     struct CachedPermutation {
         bool valid = false;
         int seed = 0;
-        std::array<std::int16_t, 512> perm{};
-        std::array<std::int16_t, 512> permMod12{};
+        std::array<std::uint8_t, 512> perm{};
+        std::array<std::uint8_t, 512> permMod12{};
     };
     static thread_local std::array<CachedPermutation, 8> cache{};
     static thread_local std::size_t nextSlot = 0;
@@ -152,9 +183,9 @@ void SimplexNoise::initMember(int seed) {
         return;
     }
 
-    std::array<std::int16_t, 256> shuffled{};
+    std::array<std::uint8_t, 256> shuffled{};
     for (int i = 0; i < 256; ++i)
-        shuffled[static_cast<std::size_t>(i)] = static_cast<std::int16_t>(i);
+        shuffled[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(i);
 
     util::DotNet35Random random(seed);
     for (int j = 0; j < 256; ++j) {
@@ -165,11 +196,13 @@ void SimplexNoise::initMember(int seed) {
         current = other;
         other = value;
     }
-    for (int k = 0; k < 512; ++k) {
-        perm[static_cast<std::size_t>(k)] =
-            shuffled[static_cast<std::size_t>(k & 0xff)];
-        permMod12[static_cast<std::size_t>(k)] =
-            static_cast<std::int16_t>(perm[static_cast<std::size_t>(k)] % 12);
+    for (int k = 0; k < 256; ++k) {
+        const auto value = shuffled[static_cast<std::size_t>(k)];
+        const auto mod12 = static_cast<std::uint8_t>(value % 12);
+        perm[static_cast<std::size_t>(k)] = value;
+        perm[static_cast<std::size_t>(k + 256)] = value;
+        permMod12[static_cast<std::size_t>(k)] = mod12;
+        permMod12[static_cast<std::size_t>(k + 256)] = mod12;
     }
     auto &entry = cache[nextSlot];
     entry.valid = true;
@@ -248,93 +281,205 @@ double SimplexNoise::Noise(double xin, double yin) const {
 }
 
 double SimplexNoise::Noise(double xin, double yin, double zin) const {
-    double num = (xin + yin + zin) * F3;
-    int num2 = fastFloor(xin + num);
-    int num3 = fastFloor(yin + num);
-    int num4 = fastFloor(zin + num);
-    double num5 = static_cast<double>(num2 + num3 + num4) * G3;
-    double num6 = static_cast<double>(num2) - num5;
-    double num7 = static_cast<double>(num3) - num5;
-    double num8 = static_cast<double>(num4) - num5;
-    double num9 = xin - num6;
-    double num10 = yin - num7;
-    double num11 = zin - num8;
-    int num12;
-    int num13;
-    int num14;
-    int num15;
-    int num16;
-    int num17;
-    if (num9 >= num10) {
-        if (num10 >= num11) {
-            num12 = 1; num13 = 0; num14 = 0;
-            num15 = 1; num16 = 1; num17 = 0;
-        } else if (num9 >= num11) {
-            num12 = 1; num13 = 0; num14 = 0;
-            num15 = 1; num16 = 0; num17 = 1;
-        } else {
-            num12 = 0; num13 = 0; num14 = 1;
-            num15 = 1; num16 = 0; num17 = 1;
-        }
-    } else if (num10 < num11) {
-        num12 = 0; num13 = 0; num14 = 1;
-        num15 = 0; num16 = 1; num17 = 1;
-    } else if (num9 < num11) {
-        num12 = 0; num13 = 1; num14 = 0;
-        num15 = 0; num16 = 1; num17 = 1;
-    } else {
-        num12 = 0; num13 = 1; num14 = 0;
-        num15 = 1; num16 = 1; num17 = 0;
-    }
-    double num18 = num9 - static_cast<double>(num12) + G3;
-    double num19 = num10 - static_cast<double>(num13) + G3;
-    double num20 = num11 - static_cast<double>(num14) + G3;
-    double num21 = num9 - static_cast<double>(num15) + 2.0 * G3;
-    double num22 = num10 - static_cast<double>(num16) + 2.0 * G3;
-    double num23 = num11 - static_cast<double>(num17) + 2.0 * G3;
-    double num24 = num9 - 1.0 + 3.0 * G3;
-    double num25 = num10 - 1.0 + 3.0 * G3;
-    double num26 = num11 - 1.0 + 3.0 * G3;
-    int num27 = num2 & 0xff;
-    int num28 = num3 & 0xff;
-    int num29 = num4 & 0xff;
-    int num30 = permMod12[static_cast<std::size_t>(num27 + perm[static_cast<std::size_t>(num28 + perm[static_cast<std::size_t>(num29)])])];
-    int num31 = permMod12[static_cast<std::size_t>(num27 + num12 + perm[static_cast<std::size_t>(num28 + num13 + perm[static_cast<std::size_t>(num29 + num14)])])];
-    int num32 = permMod12[static_cast<std::size_t>(num27 + num15 + perm[static_cast<std::size_t>(num28 + num16 + perm[static_cast<std::size_t>(num29 + num17)])])];
-    int num33 = permMod12[static_cast<std::size_t>(num27 + 1 + perm[static_cast<std::size_t>(num28 + 1 + perm[static_cast<std::size_t>(num29 + 1)])])];
-    double num34 = 0.6 - num9 * num9 - num10 * num10 - num11 * num11;
-    double num35;
-    if (num34 < 0.0) {
-        num35 = 0.0;
-    } else {
-        num34 *= num34;
-        num35 = num34 * num34 * dot(grad3[static_cast<std::size_t>(num30)], num9, num10, num11);
-    }
-    double num36 = 0.6 - num18 * num18 - num19 * num19 - num20 * num20;
-    double num37;
-    if (num36 < 0.0) {
-        num37 = 0.0;
-    } else {
-        num36 *= num36;
-        num37 = num36 * num36 * dot(grad3[static_cast<std::size_t>(num31)], num18, num19, num20);
-    }
-    double num38 = 0.6 - num21 * num21 - num22 * num22 - num23 * num23;
-    double num39;
-    if (num38 < 0.0) {
-        num39 = 0.0;
-    } else {
-        num38 *= num38;
-        num39 = num38 * num38 * dot(grad3[static_cast<std::size_t>(num32)], num21, num22, num23);
-    }
-    double num40 = 0.6 - num24 * num24 - num25 * num25 - num26 * num26;
-    double num41;
-    if (num40 < 0.0) {
-        num41 = 0.0;
-    } else {
-        num40 *= num40;
-        num41 = num40 * num40 * dot(grad3[static_cast<std::size_t>(num33)], num24, num25, num26);
-    }
+    const double num = (xin + yin + zin) * F3;
+    const int num2 = fastFloorBranchless(xin + num);
+    const int num3 = fastFloorBranchless(yin + num);
+    const int num4 = fastFloorBranchless(zin + num);
+    const double num5 = static_cast<double>(num2 + num3 + num4) * G3;
+    const double num6 = static_cast<double>(num2) - num5;
+    const double num7 = static_cast<double>(num3) - num5;
+    const double num8 = static_cast<double>(num4) - num5;
+    const double num9 = xin - num6;
+    const double num10 = yin - num7;
+    const double num11 = zin - num8;
+    // Branchless simplex-order rank: avoids 2-3 unpredictable data-dependent
+    // branches per call across the 6 equally likely tetrahedra.
+    const int xy = num9 >= num10 ? 1 : 0;
+    const int yz = num10 >= num11 ? 1 : 0;
+    const int xz = num9 >= num11 ? 1 : 0;
+    const int num12 = xy & xz;
+    const int num13 = (1 - xy) & yz;
+    const int num14 = (1 - xz) & (1 - yz);
+    const int num15 = xy | xz;
+    const int num16 = (1 - xy) | yz;
+    const int num17 = (1 - xz) | (1 - yz);
+    const double num18 = num9 - static_cast<double>(num12) + G3;
+    const double num19 = num10 - static_cast<double>(num13) + G3;
+    const double num20 = num11 - static_cast<double>(num14) + G3;
+    const double num21 = num9 - static_cast<double>(num15) + G3_2;
+    const double num22 = num10 - static_cast<double>(num16) + G3_2;
+    const double num23 = num11 - static_cast<double>(num17) + G3_2;
+    const double num24 = num9 - 1.0 + G3_3;
+    const double num25 = num10 - 1.0 + G3_3;
+    const double num26 = num11 - 1.0 + G3_3;
+    const int num27 = num2 & 0xff;
+    const int num28 = num3 & 0xff;
+    const int num29 = num4 & 0xff;
+    const auto *pTab = perm.data();
+    const auto *pMod = permMod12.data();
+    const int num30 = pMod[num27 + pTab[num28 + pTab[num29]]];
+    const int num31 = pMod[num27 + num12 + pTab[num28 + num13 + pTab[num29 + num14]]];
+    const int num32 = pMod[num27 + num15 + pTab[num28 + num16 + pTab[num29 + num17]]];
+    const int num33 = pMod[num27 + 1 + pTab[num28 + 1 + pTab[num29 + 1]]];
+
+    const double t0 = 0.6 - num9 * num9 - num10 * num10 - num11 * num11;
+    const double t0sq = t0 * t0;
+    const double num35 = zeroIfNegative(
+        t0, t0sq * t0sq * dot(grad3[static_cast<std::size_t>(num30)], num9, num10, num11));
+
+    const double t1 = 0.6 - num18 * num18 - num19 * num19 - num20 * num20;
+    const double t1sq = t1 * t1;
+    const double num37 = zeroIfNegative(
+        t1, t1sq * t1sq * dot(grad3[static_cast<std::size_t>(num31)], num18, num19, num20));
+
+    const double t2 = 0.6 - num21 * num21 - num22 * num22 - num23 * num23;
+    const double t2sq = t2 * t2;
+    const double num39 = zeroIfNegative(
+        t2, t2sq * t2sq * dot(grad3[static_cast<std::size_t>(num32)], num21, num22, num23));
+
+    const double t3 = 0.6 - num24 * num24 - num25 * num25 - num26 * num26;
+    const double t3sq = t3 * t3;
+    const double num41 = zeroIfNegative(
+        t3, t3sq * t3sq * dot(grad3[static_cast<std::size_t>(num33)], num24, num25, num26));
+
     return 32.696434 * (num35 + num37 + num39 + num41);
+}
+
+void SimplexNoise::Noise2x(double x0, double y0, double z0,
+                           double x1, double y1, double z1,
+                           double &out0, double &out1) const {
+#if defined(DSP_HAS_SSE2)
+    const __m128d vx = _mm_set_pd(x1, x0);
+    const __m128d vy = _mm_set_pd(y1, y0);
+    const __m128d vz = _mm_set_pd(z1, z0);
+
+    const __m128d vF3 = _mm_set1_pd(F3);
+    const __m128d vG3 = _mm_set1_pd(G3);
+    const __m128d vG3_2 = _mm_set1_pd(G3_2);
+    const __m128d vG3_3 = _mm_set1_pd(G3_3);
+    const __m128d vOne = _mm_set1_pd(1.0);
+    const __m128d vZero = _mm_setzero_pd();
+    const __m128d v06 = _mm_set1_pd(0.6);
+
+    const __m128d vs = _mm_mul_pd(_mm_add_pd(_mm_add_pd(vx, vy), vz), vF3);
+
+    auto floor2 = [&](__m128d v, __m128i &outInt, __m128d &outDbl) {
+        const __m128i ti = _mm_cvttpd_epi32(v);
+        const __m128d td = _mm_cvtepi32_pd(ti);
+        const __m128d lt = _mm_cmplt_pd(v, td);
+        const __m128i adj =
+            _mm_shuffle_epi32(_mm_castpd_si128(lt), _MM_SHUFFLE(3, 1, 2, 0));
+        outInt = _mm_add_epi32(ti, adj);
+        outDbl = _mm_sub_pd(td, _mm_and_pd(lt, vOne));
+    };
+
+    __m128i vi, vj, vk;
+    __m128d di, dj, dk;
+    floor2(_mm_add_pd(vx, vs), vi, di);
+    floor2(_mm_add_pd(vy, vs), vj, dj);
+    floor2(_mm_add_pd(vz, vs), vk, dk);
+
+    const __m128i vijk = _mm_add_epi32(_mm_add_epi32(vi, vj), vk);
+    const __m128d vt = _mm_mul_pd(_mm_cvtepi32_pd(vijk), vG3);
+
+    const __m128d rx0 = _mm_sub_pd(vx, _mm_sub_pd(di, vt));
+    const __m128d ry0 = _mm_sub_pd(vy, _mm_sub_pd(dj, vt));
+    const __m128d rz0 = _mm_sub_pd(vz, _mm_sub_pd(dk, vt));
+
+    const __m128d mxy = _mm_cmpge_pd(rx0, ry0);
+    const __m128d myz = _mm_cmpge_pd(ry0, rz0);
+    const __m128d mxz = _mm_cmpge_pd(rx0, rz0);
+
+    const __m128d di1 = _mm_and_pd(_mm_and_pd(mxy, mxz), vOne);
+    const __m128d dj1 = _mm_and_pd(_mm_andnot_pd(mxy, myz), vOne);
+    const __m128d dk1 = _mm_andnot_pd(_mm_or_pd(mxz, myz), vOne);
+    const __m128d di2 = _mm_and_pd(_mm_or_pd(mxy, mxz), vOne);
+    const __m128d dj2 = _mm_andnot_pd(_mm_andnot_pd(myz, mxy), vOne);
+    const __m128d dk2 = _mm_andnot_pd(_mm_and_pd(mxz, myz), vOne);
+
+    const __m128d rx1 = _mm_add_pd(_mm_sub_pd(rx0, di1), vG3);
+    const __m128d ry1 = _mm_add_pd(_mm_sub_pd(ry0, dj1), vG3);
+    const __m128d rz1 = _mm_add_pd(_mm_sub_pd(rz0, dk1), vG3);
+
+    const __m128d rx2 = _mm_add_pd(_mm_sub_pd(rx0, di2), vG3_2);
+    const __m128d ry2 = _mm_add_pd(_mm_sub_pd(ry0, dj2), vG3_2);
+    const __m128d rz2 = _mm_add_pd(_mm_sub_pd(rz0, dk2), vG3_2);
+
+    const __m128d rx3 = _mm_add_pd(_mm_sub_pd(rx0, vOne), vG3_3);
+    const __m128d ry3 = _mm_add_pd(_mm_sub_pd(ry0, vOne), vG3_3);
+    const __m128d rz3 = _mm_add_pd(_mm_sub_pd(rz0, vOne), vG3_3);
+
+    const int xy = _mm_movemask_pd(mxy);
+    const int yz = _mm_movemask_pd(myz);
+    const int xz = _mm_movemask_pd(mxz);
+    const int i1b = xy & xz;
+    const int j1b = (~xy) & yz;
+    const int k1b = (~xz) & (~yz);
+    const int i2b = xy | xz;
+    const int j2b = (~xy) | yz;
+    const int k2b = (~xz) | (~yz);
+
+    const int ia0 = _mm_cvtsi128_si32(vi) & 0xff;
+    const int ia1 = _mm_cvtsi128_si32(_mm_srli_si128(vi, 4)) & 0xff;
+    const int ja0 = _mm_cvtsi128_si32(vj) & 0xff;
+    const int ja1 = _mm_cvtsi128_si32(_mm_srli_si128(vj, 4)) & 0xff;
+    const int ka0 = _mm_cvtsi128_si32(vk) & 0xff;
+    const int ka1 = _mm_cvtsi128_si32(_mm_srli_si128(vk, 4)) & 0xff;
+
+    const auto *pTab = perm.data();
+    const auto *pMod = permMod12.data();
+    const int pk0_0 = pTab[ka0];
+    const int pk0_1 = pTab[ka0 + 1];
+    const int pk1_0 = pTab[ka1];
+    const int pk1_1 = pTab[ka1 + 1];
+    const int g0_0 = pMod[ia0 + pTab[ja0 + pk0_0]];
+    const int g0_1 = pMod[ia1 + pTab[ja1 + pk1_0]];
+    const int g1_0 = pMod[ia0 + (i1b & 1) + pTab[ja0 + (j1b & 1) + ((k1b & 1) ? pk0_1 : pk0_0)]];
+    const int g1_1 = pMod[ia1 + ((i1b >> 1) & 1) + pTab[ja1 + ((j1b >> 1) & 1) + (((k1b >> 1) & 1) ? pk1_1 : pk1_0)]];
+    const int g2_0 = pMod[ia0 + (i2b & 1) + pTab[ja0 + (j2b & 1) + ((k2b & 1) ? pk0_1 : pk0_0)]];
+    const int g2_1 = pMod[ia1 + ((i2b >> 1) & 1) + pTab[ja1 + ((j2b >> 1) & 1) + (((k2b >> 1) & 1) ? pk1_1 : pk1_0)]];
+    const int g3_0 = pMod[ia0 + 1 + pTab[ja0 + 1 + pk0_1]];
+    const int g3_1 = pMod[ia1 + 1 + pTab[ja1 + 1 + pk1_1]];
+
+    static constexpr std::array<double, 12> kGrad3X = {
+        1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0
+    };
+    static constexpr std::array<double, 12> kGrad3Y = {
+        1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0
+    };
+    static constexpr std::array<double, 12> kGrad3Z = {
+        0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0
+    };
+
+    auto corner = [&](__m128d rx, __m128d ry, __m128d rz, int g0, int g1) {
+        const __m128d t = _mm_sub_pd(
+            _mm_sub_pd(_mm_sub_pd(v06, _mm_mul_pd(rx, rx)), _mm_mul_pd(ry, ry)),
+            _mm_mul_pd(rz, rz));
+        const __m128d tsq = _mm_mul_pd(t, t);
+        const __m128d t4 = _mm_mul_pd(tsq, tsq);
+        const __m128d gx = _mm_set_pd(kGrad3X[g1], kGrad3X[g0]);
+        const __m128d gy = _mm_set_pd(kGrad3Y[g1], kGrad3Y[g0]);
+        const __m128d gz = _mm_set_pd(kGrad3Z[g1], kGrad3Z[g0]);
+        const __m128d dp = _mm_add_pd(
+            _mm_add_pd(_mm_mul_pd(gx, rx), _mm_mul_pd(gy, ry)),
+            _mm_mul_pd(gz, rz));
+        const __m128d mask = _mm_cmplt_pd(t, vZero);
+        return _mm_andnot_pd(mask, _mm_mul_pd(t4, dp));
+    };
+
+    const __m128d n0 = corner(rx0, ry0, rz0, g0_0, g0_1);
+    const __m128d n1 = corner(rx1, ry1, rz1, g1_0, g1_1);
+    const __m128d n2 = corner(rx2, ry2, rz2, g2_0, g2_1);
+    const __m128d n3 = corner(rx3, ry3, rz3, g3_0, g3_1);
+
+    const __m128d sum = _mm_add_pd(_mm_add_pd(_mm_add_pd(n0, n1), n2), n3);
+    const __m128d res = _mm_mul_pd(_mm_set1_pd(32.696434), sum);
+    out0 = _mm_cvtsd_f64(res);
+    out1 = _mm_cvtsd_f64(_mm_unpackhi_pd(res, res));
+#else
+    out0 = Noise(x0, y0, z0);
+    out1 = Noise(x1, y1, z1);
+#endif
 }
 
 double SimplexNoise::Noise(double x, double y, double z, double w) const {
@@ -437,16 +582,7 @@ double SimplexNoise::Noise2DFBM(double x, double y, int nOctaves,
 
 double SimplexNoise::Noise3DFBM(double x, double y, double z, int nOctaves,
                                 double deltaAmp, double deltaWLen) const {
-    double num = 0.0;
-    double num2 = 0.5;
-    for (int i = 0; i < nOctaves; ++i) {
-        num += Noise(x, y, z) * num2;
-        num2 *= deltaAmp;
-        x *= deltaWLen;
-        y *= deltaWLen;
-        z *= deltaWLen;
-    }
-    return num;
+    return Noise3DFBMInitialAmp(x, y, z, nOctaves, deltaAmp, deltaWLen, 0.5);
 }
 
 double SimplexNoise::Noise3DFBMInitialAmp(double x, double y, double z,
@@ -454,12 +590,23 @@ double SimplexNoise::Noise3DFBMInitialAmp(double x, double y, double z,
                                           double deltaWLen, double initialAmp) const {
     double num = 0.0;
     double num2 = initialAmp;
-    for (int i = 0; i < nOctaves; ++i) {
-        num += Noise(x, y, z) * num2;
+    int i = 0;
+    for (; i + 1 < nOctaves; i += 2) {
+        const double x1 = x * deltaWLen;
+        const double y1 = y * deltaWLen;
+        const double z1 = z * deltaWLen;
+        double s0, s1;
+        Noise2x(x, y, z, x1, y1, z1, s0, s1);
+        num += s0 * num2;
         num2 *= deltaAmp;
-        x *= deltaWLen;
-        y *= deltaWLen;
-        z *= deltaWLen;
+        num += s1 * num2;
+        num2 *= deltaAmp;
+        x = x1 * deltaWLen;
+        y = y1 * deltaWLen;
+        z = z1 * deltaWLen;
+    }
+    if (i < nOctaves) {
+        num += Noise(x, y, z) * num2;
     }
     return num;
 }
@@ -469,14 +616,61 @@ double SimplexNoise::RidgedNoise(double x, double y, double z, int nOctaves,
                                  double initialAmp) const {
     double num = 0.0;
     double num2 = initialAmp;
-    for (int i = 0; i < nOctaves; ++i) {
-        num += std::abs(Noise(x, y, z) * num2);
+    int i = 0;
+    for (; i + 1 < nOctaves; i += 2) {
+        const double x1 = x * deltaWLen;
+        const double y1 = y * deltaWLen;
+        const double z1 = z * deltaWLen;
+        double s0, s1;
+        Noise2x(x, y, z, x1, y1, z1, s0, s1);
+        num += std::abs(s0 * num2);
         num2 *= deltaAmp;
-        x *= deltaWLen;
-        y *= deltaWLen;
-        z *= deltaWLen;
+        num += std::abs(s1 * num2);
+        num2 *= deltaAmp;
+        x = x1 * deltaWLen;
+        y = y1 * deltaWLen;
+        z = z1 * deltaWLen;
+    }
+    if (i < nOctaves) {
+        num += std::abs(Noise(x, y, z) * num2);
     }
     return num;
+}
+
+std::pair<double, double> SimplexNoise::RidgedAndFBM3D(
+    double x, double y, double z, int nOctaves,
+    double ridgedDeltaAmp, double ridgedInitialAmp,
+    double fbmDeltaAmp, double fbmInitialAmp,
+    double deltaWLen) const {
+    double ridged = 0.0;
+    double fbm = 0.0;
+    double ridgedAmp = ridgedInitialAmp;
+    double fbmAmp = fbmInitialAmp;
+    int i = 0;
+    for (; i + 1 < nOctaves; i += 2) {
+        const double x1 = x * deltaWLen;
+        const double y1 = y * deltaWLen;
+        const double z1 = z * deltaWLen;
+        double s0, s1;
+        Noise2x(x, y, z, x1, y1, z1, s0, s1);
+        ridged += std::abs(s0 * ridgedAmp);
+        fbm += s0 * fbmAmp;
+        ridgedAmp *= ridgedDeltaAmp;
+        fbmAmp *= fbmDeltaAmp;
+        ridged += std::abs(s1 * ridgedAmp);
+        fbm += s1 * fbmAmp;
+        ridgedAmp *= ridgedDeltaAmp;
+        fbmAmp *= fbmDeltaAmp;
+        x = x1 * deltaWLen;
+        y = y1 * deltaWLen;
+        z = z1 * deltaWLen;
+    }
+    if (i < nOctaves) {
+        const double sample = Noise(x, y, z);
+        ridged += std::abs(sample * ridgedAmp);
+        fbm += sample * fbmAmp;
+    }
+    return {ridged, fbm};
 }
 
 }

@@ -250,10 +250,9 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
     const auto spacing = static_cast<float>(static_cast<double>(2.1f) /
                                             static_cast<double>(planet.radius));
 
-    std::vector<Vector3> veinVectors;
-    veinVectors.reserve(512);
-    std::vector<int> veinTypes;
-    veinTypes.reserve(512);
+    std::array<Vector3, 512> veinVectors;
+    std::array<int, 512> veinTypes;
+    std::size_t veinGroupCount = 0;
 
     Vector3 birthPoint;
     if (birth) {
@@ -266,10 +265,10 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
             birthPoint = points.birthPoint;
             birthPoint.normalize();
             birthPoint = birthPoint * 0.75f;
-            veinVectors.emplace_back(points.resourcePoint0);
-            veinTypes.emplace_back(static_cast<int>(EVeinType::Iron));
-            veinVectors.emplace_back(points.resourcePoint1);
-            veinTypes.emplace_back(static_cast<int>(EVeinType::Copper));
+            veinVectors[veinGroupCount] = points.resourcePoint0;
+            veinTypes[veinGroupCount++] = static_cast<int>(EVeinType::Iron);
+            veinVectors[veinGroupCount] = points.resourcePoint1;
+            veinTypes[veinGroupCount++] = static_cast<int>(EVeinType::Copper);
         }
     } else {
         birthPoint = {
@@ -281,16 +280,24 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
                      static_cast<float>(placementRandom.nextDouble() * 0.4 + 0.2);
     }
 
-    for (int type = 1; type < 15 && veinVectors.size() < 512; ++type) {
+    const double spacingSqD =
+        static_cast<double>(spacing) * static_cast<double>(spacing);
+    for (int type = 1; type < 15 && veinGroupCount < 512; ++type) {
         auto attempts = spot[static_cast<std::size_t>(type)];
         if (attempts > 1) attempts += placementRandom.next(-1, 2);
         const auto veinType = static_cast<EVeinType>(type);
+        const bool isOil = (type == static_cast<int>(EVeinType::Oil));
+        const bool needHeight = (!algorithm7 || veinType == EVeinType::Bamboo);
+        // The reference forms this product inline in the comparison, so
+        // it stays in double and the comparison happens in double.
+        const double threshold =
+            spacingSqD * static_cast<double>(isOil ? 100.0f : 196.0f);
         // kUnderwaterOilPercentage: up to 15 % (ceil) of oil clusters may sit
         // at least 1 m below sea level; each accepted underwater oil cluster
         // consumes one allowance and adds one extra attempt to replace it.
         int underwaterOilRemaining =
             vein_detail::underwaterOilAllowance(veinType, attempts);
-        for (int cluster = 0; cluster < attempts && veinVectors.size() < 512; ++cluster) {
+        for (int cluster = 0; cluster < attempts && veinGroupCount < 512; ++cluster) {
             Vector3 center;
             bool accepted = false;
             int retries = 0;
@@ -299,45 +306,41 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
                     static_cast<float>(placementRandom.nextDouble()) * 2.0f - 1.0f,
                     static_cast<float>(placementRandom.nextDouble()) * 2.0f - 1.0f,
                     static_cast<float>(placementRandom.nextDouble()) * 2.0f - 1.0f};
-                if (type != static_cast<int>(EVeinType::Oil)) center = center + birthPoint;
+                if (!isOil) center = center + birthPoint;
                 center.normalize();
-                float height = 0.0f;
-                if (planet.algoId != 7 || veinType == EVeinType::Bamboo)
-                    height = data.queryHeight(center);
-                if (!vein_detail::acceptsVeinCenter(
-                        planet.algoId, veinType, height, planet.radius,
-                        planet.realRadius(), underwaterOilRemaining))
-                    continue;
-                auto minDistance = (type == static_cast<int>(EVeinType::Oil)) ? 100.0f : 196.0f;
-                // The reference forms this product inline in the comparison, so
-                // it stays in double and the comparison happens in double.
-                const auto threshold = static_cast<double>(spacing) *
-                                       static_cast<double>(spacing) *
-                                       static_cast<double>(minDistance);
-                auto tooClose = false;
-                for (const auto &other: veinVectors) {
-                    if (static_cast<double>((other - center).sqrMagnitude()) <
+                // Check spacing against existing clusters before querying
+                // terrain height: both predicates are pure and independent, so
+                // rejecting colliding candidates first avoids expensive lazy
+                // vertex evaluations whose result would be discarded.
+                bool tooClose = false;
+                for (std::size_t k = 0; k < veinGroupCount; ++k) {
+                    if (static_cast<double>((veinVectors[k] - center).sqrMagnitude()) <
                         threshold) {
                         tooClose = true;
                         break;
                     }
                 }
-                if (!tooClose) {
-                    // Only the shared base-class path (non-7 algorithms) tracks
-                    // the underwater oil allowance; Algorithm7 overrides
-                    // GenerateVeins without that bookkeeping.
-                    if (planet.algoId != 7 && veinType == EVeinType::Oil &&
-                        height <= planet.radius - 1.0f) {
-                        --underwaterOilRemaining;
-                        ++attempts;
-                    }
-                    accepted = true;
-                    break;
+                if (tooClose) continue;
+                float height = 0.0f;
+                if (needHeight)
+                    height = data.queryHeight(center);
+                if (!vein_detail::acceptsVeinCenter(
+                        planet.algoId, veinType, height, planet.radius,
+                        planet.realRadius(), underwaterOilRemaining))
+                    continue;
+                // Only the shared base-class path (non-7 algorithms) tracks
+                // the underwater oil allowance; Algorithm7 overrides
+                // GenerateVeins without that bookkeeping.
+                if (!algorithm7 && isOil && height <= planet.radius - 1.0f) {
+                    --underwaterOilRemaining;
+                    ++attempts;
                 }
+                accepted = true;
+                break;
             }
             if (accepted) {
-                veinVectors.emplace_back(center);
-                veinTypes.emplace_back(type);
+                veinVectors[veinGroupCount] = center;
+                veinTypes[veinGroupCount++] = type;
             }
         }
     }
@@ -345,48 +348,51 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
     constexpr Vector3 up{0.0f, 1.0f, 0.0f};
     constexpr Vector3 right{1.0f, 0.0f, 0.0f};
     constexpr Vector3 forward{0.0f, 0.0f, 1.0f};
-    for (std::size_t group = 0; group < veinVectors.size(); ++group) {
-        auto normalized = veinVectors[group].normalized();
+    static thread_local std::vector<Vector2> points;
+    bool hasOilResourceScale = false;
+    float oilResourceScale = 0.0f;
+    for (std::size_t group = 0; group < veinGroupCount; ++group) {
         auto type = veinTypes[group];
         auto index = static_cast<std::size_t>(type);
-        std::vector<Vector2> points;
-        points.reserve(32);
+        const bool isOil = (type == static_cast<int>(EVeinType::Oil));
+        points.clear();
         points.emplace_back(Vector2{});
         auto count = util::mathfRoundToInt(
             veinCount[index] * static_cast<float>(placementRandom.next(20, 25)));
-        if (type == static_cast<int>(EVeinType::Oil)) count = 1;
+        if (isOil) count = 1;
         auto opacity = veinOpacity[index];
         if (birth && !algorithm7 && group < 2) {
             count = 6;
             opacity = 0.2f;
         }
-        int rounds = 0;
-        while (rounds++ < 20) {
-            auto initialCount = points.size();
-            for (std::size_t i = 0; i < initialCount && points.size() < static_cast<std::size_t>(std::max(count, 0)); ++i) {
-                if (points[i].sqrMagnitude() > 36.0f) continue;
-                auto angle = placementRandom.nextDouble() * 3.14159265358979323846 * 2.0;
-                Vector2 direction{static_cast<float>(std::cos(angle)),
-                                  static_cast<float>(std::sin(angle))};
-                direction = direction + points[i] * 0.2f;
-                direction = direction.normalized();
-                auto point = points[i] + direction;
-                bool duplicate = false;
-                for (const auto &old: points) {
-                    if ((old - point).sqrMagnitude() < 0.85f) {
-                        duplicate = true;
-                        break;
+        const auto targetCount = static_cast<std::size_t>(std::max(count, 0));
+        if (points.size() < targetCount) {
+            int rounds = 0;
+            while (rounds++ < 20) {
+                auto initialCount = points.size();
+                for (std::size_t i = 0; i < initialCount && points.size() < targetCount; ++i) {
+                    if (points[i].sqrMagnitude() > 36.0f) continue;
+                    auto angle = placementRandom.nextDouble() * 3.14159265358979323846 * 2.0;
+                    Vector2 direction{static_cast<float>(std::cos(angle)),
+                                      static_cast<float>(std::sin(angle))};
+                    direction = direction + points[i] * 0.2f;
+                    direction = direction.normalized();
+                    auto point = points[i] + direction;
+                    bool duplicate = false;
+                    for (const auto &old: points) {
+                        if ((old - point).sqrMagnitude() < 0.85f) {
+                            duplicate = true;
+                            break;
+                        }
                     }
+                    if (!duplicate) points.emplace_back(point);
                 }
-                if (!duplicate) points.emplace_back(point);
+                if (points.size() >= targetCount) break;
             }
-            if (points.size() >= static_cast<std::size_t>(std::max(count, 0))) break;
         }
 
-        const auto rotation = terrain::fromToRotation(up, normalized);
-        // GenerateVeins uses the Unity operator here, not Maths.QRotate.
-        Vector3 basisRight = terrain::unityRotate(rotation, right);
-        Vector3 basisForward = terrain::unityRotate(rotation, forward);
+        const bool needNodeHeight =
+            !algorithm7 && planet.waterItemId != 0 && !isOil;
         // The reference reads PlanetModelingManager's per-id model tables, which
         // are zero-filled for any id without a prototype.  Mirror that rather
         // than failing: DotNet35Random::next() skips its sample when the range
@@ -394,9 +400,14 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
         const auto *veinProto = veinProtoSet.select(type);
         const auto modelIndex = veinProto != nullptr ? veinProto->modelIndex : 0;
         const auto modelCount = veinProto != nullptr ? veinProto->modelCount : 0;
-        auto amountScaleForType = type == static_cast<int>(EVeinType::Oil)
-                                      ? util::mathfPow(resourceScale, 0.5f)
-                                      : resourceScale;
+        float amountScaleForType = resourceScale;
+        if (isOil) {
+            if (!hasOilResourceScale) {
+                oilResourceScale = util::mathfPow(resourceScale, 0.5f);
+                hasOilResourceScale = true;
+            }
+            amountScaleForType = oilResourceScale;
+        }
         auto amount = util::mathfRoundToInt(static_cast<float>(
             static_cast<double>(opacity) * 100000.0 *
             static_cast<double>(amountScaleForType)));
@@ -408,6 +419,29 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
                           : 15000;
         auto minValue = amount - spread;
         auto maxValue = amount + spread + 1;
+        if (!needNodeHeight) {
+            // eraseVegetableAtPoint is a no-op and acceptsVeinNode is always
+            // true, so basis rotation, node positions, and oil snapping are
+            // dead; only the exact RNG sequence and node amounts remain.
+            const auto nodeCount = points.size();
+            summary.nodeCount[index] += static_cast<std::uint32_t>(nodeCount);
+            std::int64_t groupAmount = 0;
+            for (std::size_t pIdx = 0; pIdx < nodeCount; ++pIdx) {
+                (void)placementRandom.next(modelIndex, modelIndex + modelCount);
+                auto nodeAmount = util::mathfRoundToInt(static_cast<float>(
+                    static_cast<double>(placementRandom.next(minValue, maxValue)) *
+                    static_cast<double>(amountScale)));
+                if (nodeAmount < 1) nodeAmount = 1;
+                groupAmount += nodeAmount;
+            }
+            summary.baseAmount[index] += groupAmount;
+            continue;
+        }
+        const auto normalized = veinVectors[group].normalized();
+        const auto rotation = terrain::fromToRotation(up, normalized);
+        // GenerateVeins uses the Unity operator here, not Maths.QRotate.
+        const Vector3 basisRight = terrain::unityRotate(rotation, right);
+        const Vector3 basisForward = terrain::unityRotate(rotation, forward);
         for (const auto &point: points) {
             auto offset = (basisRight * point.x + basisForward * point.y) * spacing;
             auto position = normalized + offset;
@@ -416,16 +450,12 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
                 static_cast<double>(placementRandom.next(minValue, maxValue)) *
                 static_cast<double>(amountScale)));
             if (nodeAmount < 1) nodeAmount = 1;
-            if (type == static_cast<int>(EVeinType::Oil))
-                position = terrain::rawSnap(position, planet.radius);
             data.eraseVegetableAtPoint(position);
-            if (planet.algoId != 7 && planet.waterItemId != 0) {
-                const auto height = data.queryHeight(position);
-                if (!vein_detail::acceptsVeinNode(
-                        planet.algoId, planet.waterItemId, height,
-                        planet.radius, static_cast<EVeinType>(type)))
-                    continue;
-            }
+            const auto height = data.queryHeight(position);
+            if (!vein_detail::acceptsVeinNode(
+                    planet.algoId, planet.waterItemId, height,
+                    planet.radius, static_cast<EVeinType>(type)))
+                continue;
             ++summary.nodeCount[index];
             summary.baseAmount[index] += nodeAmount;
         }
