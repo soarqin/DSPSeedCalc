@@ -65,6 +65,8 @@ public:
     // which candidate NameGen accepts.
     [[nodiscard]] bool hasStarName(const std::string &name) const;
     void addStarName(const std::string &name);
+    // Combined check-and-insert that hashes `name` once; returns true if added.
+    bool tryAddStarName(const std::string &name);
 
     [[nodiscard]] inline Star *starById(int starId) const {
         auto num = starId - 1;

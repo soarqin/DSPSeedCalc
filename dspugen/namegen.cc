@@ -8,65 +8,95 @@
 
 #include "namegen.hh"
 #include "util/dotnet35random.hh"
-#include <fmt/format.h>
+#include <cctype>
+#include <cstring>
+#include <string_view>
 
 namespace dspugen {
 
-void strReplace(std::string &subject, const std::string &search,
-                const std::string &replace) {
+namespace {
+
+void strReplace(std::string &subject, std::string_view search,
+                std::string_view replace) {
     size_t pos = 0;
     while ((pos = subject.find(search, pos)) != std::string::npos) {
         subject.replace(pos, search.length(), replace);
         pos += replace.length();
     }
 }
+
+inline void write2Digits(char *dst, int value) {
+    dst[0] = static_cast<char>('0' + (value / 10));
+    dst[1] = static_cast<char>('0' + (value % 10));
+}
+
+inline void write4Digits(char *dst, int value) {
+    write2Digits(dst, value / 100);
+    write2Digits(dst + 2, value % 100);
+}
+
+inline std::string concat2(std::string_view a, std::string_view b) {
+    std::string out;
+    out.reserve(a.size() + b.size());
+    out.append(a);
+    out.append(b);
+    return out;
+}
+
+inline std::string concat3(std::string_view a, std::string_view b,
+                           std::string_view c) {
+    std::string out;
+    out.reserve(a.size() + b.size() + c.size());
+    out.append(a);
+    out.append(b);
+    out.append(c);
+    return out;
+}
+
+}
+
 template<typename T, int N>
 char (&dim_helper(T(&)[N]))[N];
 #define dim(x) (sizeof(dim_helper(x)))
 
 std::string NameGen::randomName(int seed) {
-    static const std::string con0[39] = {
+    static constexpr std::string_view con0[39] = {
         "p", "t", "c", "k", "b", "d", "g", "f", "ph", "s",
         "sh", "th", "h", "v", "z", "th", "r", "ch", "tr", "dr",
         "m", "n", "l", "y", "w", "sp", "st", "sk", "sc", "sl",
         "pl", "cl", "bl", "gl", "fr", "fl", "pr", "br", "cr"
     };
 
-    static const std::string con1[16] = {
+    static constexpr std::string_view con1[16] = {
         "thr", "ex", "ec", "el", "er", "ev", "il", "is", "it", "ir",
         "up", "ut", "ur", "un", "gt", "phr"
     };
 
-    static const std::string vow0[7] = {"a", "an", "am", "al", "o", "u", "xe"};
+    static constexpr std::string_view vow0[7] = {"a", "an", "am", "al", "o", "u", "xe"};
 
-    static const std::string vow1[23] = {
+    static constexpr std::string_view vow1[23] = {
         "ea", "ee", "ie", "i", "e", "a", "er", "a", "u", "oo",
         "u", "or", "o", "oa", "ar", "a", "ei", "ai", "i", "au",
         "ou", "ao", "ir"
     };
 
-    static const std::string vow2[7] = {"y", "oi", "io", "iur", "ur", "ac", "ic"};
+    static constexpr std::string_view vow2[7] = {"y", "oi", "io", "iur", "ur", "ac", "ic"};
 
-    static const std::string ending[18] = {
+    static constexpr std::string_view ending[18] = {
         "er", "n", "un", "or", "ar", "o", "o", "ans", "us", "ix",
         "us", "iurs", "a", "eo", "urn", "es", "eon", "y"
-    };
-
-    static const std::string roman[21] = {
-        "", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX",
-        "X", "XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX",
-        "XX"
     };
 
     util::DotNet35Random dotNet35Random(seed);
     int num = static_cast<int>(dotNet35Random.nextDouble() * 1.8 + 2.3);
     std::string text;
+    text.reserve(16);
     for (int i = 0; i < num; i++) {
         if (dotNet35Random.nextDouble() >= 0.05000000074505806 || i != 0) {
-            text += ((dotNet35Random.nextDouble() >= 0.97000002861022949 && num < 4) ? con1[dotNet35Random.next(dim(con1))] : con0[dotNet35Random.next(dim(con0))]);
-            text += ((i == num - 1 && dotNet35Random.nextDouble() < 0.89999997615814209) ?  ending[dotNet35Random.next(dim(ending))] : (dotNet35Random.nextDouble() >= 0.97000002861022949 ? vow2[dotNet35Random.next(dim(vow2))] : vow1[dotNet35Random.next(dim(vow1))]));
+            text.append((dotNet35Random.nextDouble() >= 0.97000002861022949 && num < 4) ? con1[dotNet35Random.next(dim(con1))] : con0[dotNet35Random.next(dim(con0))]);
+            text.append((i == num - 1 && dotNet35Random.nextDouble() < 0.89999997615814209) ?  ending[dotNet35Random.next(dim(ending))] : (dotNet35Random.nextDouble() >= 0.97000002861022949 ? vow2[dotNet35Random.next(dim(vow2))] : vow1[dotNet35Random.next(dim(vow1))]));
         } else {
-            text += vow0[dotNet35Random.next(dim(vow0))];
+            text.append(vow0[dotNet35Random.next(dim(vow0))]);
         }
     }
 
@@ -76,7 +106,8 @@ std::string NameGen::randomName(int seed) {
     strReplace(text, "eea", "ea");
     strReplace(text, "aa", "a");
     strReplace(text, "yy", "y");
-    text[0] = std::toupper(text[0]);
+    if (!text.empty())
+        text[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(text[0])));
     return text;
 }
 
@@ -85,11 +116,9 @@ std::string NameGen::randomStarName(int seed, int lcid, Star *starData, Galaxy *
     int num = 0;
     while (num++ < 256) {
         std::string text = _randomStarName(dotNet35Random.next(), lcid, starData);
-        // Same predicate as scanning galaxy->stars for an equal name, but filtered by
-        // hash first; see Galaxy::hasStarName. The fallback below is registered too,
-        // because the old scan also saw an assigned "XStar".
-        if (!galaxy->hasStarName(text)) {
-            galaxy->addStarName(text);
+        // Same predicate as scanning galaxy->stars for an equal name, filtered
+        // by hash and inserted in one pass so accepted names are hashed once.
+        if (galaxy->tryAddStarName(text)) {
             return text;
         }
     }
@@ -127,7 +156,7 @@ std::string NameGen::_randomStarName(int seed, int lcid, Star *starData) {
 }
 
 std::string NameGen::randomStarNameFromRawNames(int seed, int lcid) {
-    static const std::string raw_star_names[425] = {
+    static constexpr std::string_view raw_star_names[425] = {
         "Acamar", "Achernar", "Achird", "Acrab", "Acrux", "Acubens", "Adhafera", "Adhara", "Adhil", "Agena",
         "Aladfar", "Albaldah", "Albali", "Albireo", "Alchiba", "Alcor", "Alcyone", "Alderamin", "Aldhibain", "Aldib",
         "Alfecca", "Alfirk", "Algedi", "Algenib", "Algenubi", "Algieba", "Algjebbath", "Algol", "Algomeyla", "Algorab",
@@ -189,7 +218,7 @@ std::string NameGen::randomStarNameFromRawNames(int seed, int lcid) {
         "Zubenelakrab", "ZubenElgenubi", "Zubeneschamali", "ZubenHakrabi", "Zubra"
     };
 
-    static const std::string raw_star_names_zhcn[548] = {
+    static constexpr std::string_view raw_star_names_zhcn[548] = {
     "Kat", "十字架二", "仙女座ξ", "天琴座\xce\xb7", "天龙座\xce\xb7",
     "天龙座\xce\xb6", "狐狸座\xce\xb1", "天龙座\xce\xb3", "亚马逊星", "阿波罗",
     "室女座\xce\xb3", "牧夫座\xce\xb8", "天龙座\xce\xb2", "天龙座σ", "天鹅座π1",
@@ -306,14 +335,14 @@ std::string NameGen::randomStarNameFromRawNames(int seed, int lcid) {
     int num = dotNet35Random.next();
     if (lcid == 2052) {
         num %= dim(raw_star_names_zhcn);
-        return raw_star_names_zhcn[num];
+        return std::string(raw_star_names_zhcn[num]);
     }
     num %= dim(raw_star_names);
-    return raw_star_names[num];
+    return std::string(raw_star_names[num]);
 }
 
-inline const std::string &constellations(int num) {
-    static const std::string str[88] = {
+inline std::string_view constellations(int num) {
+    static constexpr std::string_view str[88] = {
         "Andromedae", "Antliae", "Apodis", "Aquarii", "Aquilae", "Arae", "Arietis", "Aurigae", "Bootis", "Caeli",
         "Camelopardalis", "Cancri", "Canum Venaticorum", "Canis Majoris", "Canis Minoris", "Capricorni", "Carinae",
         "Cassiopeiae", "Centauri", "Cephei",
@@ -333,8 +362,8 @@ inline const std::string &constellations(int num) {
     return str[num % dim(str)];
 }
 
-inline const std::string &constellations_zhcn(int num) {
-    static const std::string str[88] = {
+inline std::string_view constellations_zhcn(int num) {
+    static constexpr std::string_view str[88] = {
         "仙女座", "唧筒座", "天燕座", "宝瓶座", "天鹰座", "天坛座", "白羊座", "御夫座", "牧夫座", "雕具座",
         "鹿豹座", "巨蟹座", "猎犬座", "大犬座", "小犬座", "摩羯座", "船底座", "仙后座", "半人马座", "仙王座",
         "鲸鱼座", "蝘蜓座", "圆规座", "天鸽座", "后发座", "南冕座", "北冕座", "乌鸦座", "巨爵座", "南十字座",
@@ -350,12 +379,12 @@ inline const std::string &constellations_zhcn(int num) {
 }
 
 std::string NameGen::randomStarNameWithConstellationAlpha(int seed, int lcid) {
-    static const std::string alphabeta[11] = {
+    static constexpr std::string_view alphabeta[11] = {
         "Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Kappa",
         "Lambda"
     };
 
-    static const std::string alphabeta_letter[11] = {
+    static constexpr std::string_view alphabeta_letter[11] = {
         "\xce\xb1", "\xce\xb2", "\xce\xb3", "\xce\xb4", "\xce\xb5", "\xce\xb6", "\xce\xb7", "\xce\xb8", "\xce\xb9", "\xce\xba",
         "\xce\xbb"
     };
@@ -369,31 +398,34 @@ std::string NameGen::randomStarNameWithConstellationAlpha(int seed, int lcid) {
         // selecting from the zhcn constellation table.
         num = dotNet35Random.next();
         num %= 88;
-        return constellations_zhcn(num) + alphabeta_letter[num2];
+        return concat2(constellations_zhcn(num), alphabeta_letter[num2]);
     }
-    std::string text = constellations(num);
+    const std::string_view text = constellations(num);
     if (text.length() > 10) {
-        return alphabeta_letter[num2] + " " + text;
+        return concat3(alphabeta_letter[num2], " ", text);
     }
-    return alphabeta[num2] + " " + text;
+    return concat3(alphabeta[num2], " ", text);
 }
 
 std::string NameGen::randomStarNameWithConstellationNumber(int seed, int lcid) {
     util::DotNet35Random dotNet35Random(seed);
     int num = dotNet35Random.next();
     int num2 = dotNet35Random.next(27, 75);
+    char numBuf[2];
+    write2Digits(numBuf, num2);
+    const std::string_view digits(numBuf, 2);
     if (lcid == 2052) {
         // The reference consumes an extra Next() for Chinese locale before
         // selecting from the zhcn constellation table.
         num = dotNet35Random.next();
         num %= 88;
-        return constellations_zhcn(num) + " " + std::to_string(num2);
+        return concat3(constellations_zhcn(num), " ", digits);
     }
-    return std::to_string(num2) + ' ' + constellations(num);
+    return concat3(digits, " ", constellations(num));
 }
 
 std::string NameGen::randomGiantStarNameFromRawNames(int seed, int lcid) {
-    static const std::string raw_giant_names[60] = {
+    static constexpr std::string_view raw_giant_names[60] = {
         "AH Scorpii", "Aldebaran", "Alpha Herculis", "Antares", "Arcturus", "AV Persei", "BC Cygni", "Betelgeuse",
         "BI Cygni", "BO Carinae",
         "Canopus", "CE Tauri", "CK Carinae", "CW Leonis", "Deneb", "Epsilon Aurigae", "Eta Carinae", "EV Carinae",
@@ -408,7 +440,7 @@ std::string NameGen::randomGiantStarNameFromRawNames(int seed, int lcid) {
         "VX Sagittarii", "VY Canis Majoris", "WOH G64", "XX Persei"
     };
 
-    static const std::string raw_giant_names_zhcn[60] = {
+    static constexpr std::string_view raw_giant_names_zhcn[60] = {
     "天蝎座AH", "毕宿五", "武仙座\xce\xb1", "心宿二", "大角",
     "英仙座AV", "天鹅座BC", "参宿四", "天鹅座BI", "船底座BO",
     "老人星", "金牛座CE", "船底座CK", "狮子座CW", "天津四",
@@ -427,10 +459,10 @@ std::string NameGen::randomGiantStarNameFromRawNames(int seed, int lcid) {
     int num = dotNet35Random.next();
     if (lcid == 2052) {
         num %= dim(raw_giant_names_zhcn);
-        return raw_giant_names_zhcn[num];
+        return std::string(raw_giant_names_zhcn[num]);
     }
     num %= dim(raw_giant_names);
-    return raw_giant_names[num];
+    return std::string(raw_giant_names[num]);
 }
 
 std::string NameGen::randomGiantStarNameWithConstellationAlpha(int seed, int lcid) {
@@ -443,47 +475,93 @@ std::string NameGen::randomGiantStarNameWithConstellationAlpha(int seed, int lci
     if (lcid == 2052) {
         // Chinese: constellation name + two-letter suffix (no extra RNG call).
         num %= 88;
-        char c1 = static_cast<char>(num4);
-        char c2 = static_cast<char>(num5);
-        return constellations_zhcn(num) + std::string(1, c1) + std::string(1, c2);
+        char suffix[2] = {static_cast<char>(num4), static_cast<char>(num5)};
+        return concat2(constellations_zhcn(num), std::string_view(suffix, 2));
     }
     // C# promotes ushort + char to int before concatenating the string.
-    return std::to_string(num4 + num5) + ' ' + constellations(num);
+    const int sum = num4 + num5; // 145..180, always 3 digits
+    char digits[3] = {
+        static_cast<char>('0' + (sum / 100)),
+        static_cast<char>('0' + ((sum / 10) % 10)),
+        static_cast<char>('0' + (sum % 10))
+    };
+    return concat3(std::string_view(digits, 3), " ", constellations(num));
 }
 
 std::string NameGen::randomGiantStarNameWithFormat(int seed) {
-    static const std::string giant_name_formats[7] = {"HD {0:04}{1:02}", "HDE {0:04}{1:02}", "HR {0:04}", "HV {0:04}", "LBV {0:04}-{1:02}", "NSV {0:04}", "YSC {0:04}-{1:02}"};
-
     util::DotNet35Random dotNet35Random(seed);
     int num = dotNet35Random.next();
     int num2 = dotNet35Random.next(10000);
     int num3 = dotNet35Random.next(100);
-    num %= dim(giant_name_formats);
-    return fmt::format(giant_name_formats[num], num2, num3);
+    char buf[16];
+    char *p = buf;
+    switch (num % 7) {
+    case 0:
+        std::memcpy(p, "HD ", 3); p += 3;
+        write4Digits(p, num2); p += 4;
+        write2Digits(p, num3); p += 2;
+        break;
+    case 1:
+        std::memcpy(p, "HDE ", 4); p += 4;
+        write4Digits(p, num2); p += 4;
+        write2Digits(p, num3); p += 2;
+        break;
+    case 2:
+        std::memcpy(p, "HR ", 3); p += 3;
+        write4Digits(p, num2); p += 4;
+        break;
+    case 3:
+        std::memcpy(p, "HV ", 3); p += 3;
+        write4Digits(p, num2); p += 4;
+        break;
+    case 4:
+        std::memcpy(p, "LBV ", 4); p += 4;
+        write4Digits(p, num2); p += 4;
+        *p++ = '-';
+        write2Digits(p, num3); p += 2;
+        break;
+    case 5:
+        std::memcpy(p, "NSV ", 4); p += 4;
+        write4Digits(p, num2); p += 4;
+        break;
+    default:
+        std::memcpy(p, "YSC ", 4); p += 4;
+        write4Digits(p, num2); p += 4;
+        *p++ = '-';
+        write2Digits(p, num3); p += 2;
+        break;
+    }
+    return std::string(buf, static_cast<std::size_t>(p - buf));
 }
 
 std::string NameGen::randomNeutronStarNameWithFormat(int seed) {
-    static const std::string neutron_star_name_formats[2] = {"NTR J{0:02}{1:02}+{2:02}", "NTR J{0:02}{1:02}-{2:02}"};
-
     util::DotNet35Random dotNet35Random(seed);
     int num = dotNet35Random.next();
     int num2 = dotNet35Random.next(24);
     int num3 = dotNet35Random.next(60);
     int num4 = dotNet35Random.next(0, 60);
-    num %= dim(neutron_star_name_formats);
-    return fmt::format(neutron_star_name_formats[num], num2, num3, num4);
+    char buf[16];
+    std::memcpy(buf, "NTR J", 5);
+    write2Digits(buf + 5, num2);
+    write2Digits(buf + 7, num3);
+    buf[9] = (num % 2 == 0) ? '+' : '-';
+    write2Digits(buf + 10, num4);
+    return std::string(buf, 12);
 }
 
 std::string NameGen::randomBlackHoleNameWithFormat(int seed) {
-    static const std::string black_hole_name_formats[2] = {"DSR J{0:02}{1:02}+{2:02}", "DSR J{0:02}{1:02}-{2:02}"};
-
     util::DotNet35Random dotNet35Random(seed);
     int num = dotNet35Random.next();
     int num2 = dotNet35Random.next(24);
     int num3 = dotNet35Random.next(60);
     int num4 = dotNet35Random.next(0, 60);
-    num %= dim(black_hole_name_formats);
-    return fmt::format(black_hole_name_formats[num], num2, num3, num4);
+    char buf[16];
+    std::memcpy(buf, "DSR J", 5);
+    write2Digits(buf + 5, num2);
+    write2Digits(buf + 7, num3);
+    buf[9] = (num % 2 == 0) ? '+' : '-';
+    write2Digits(buf + 10, num4);
+    return std::string(buf, 12);
 }
 
 }

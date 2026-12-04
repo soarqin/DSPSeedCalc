@@ -89,6 +89,7 @@ enum : int {
 
 class Star;
 class Galaxy;
+struct ThemeProto;
 
 class Planet {
 public:
@@ -160,8 +161,8 @@ public:
     void generateGas();
 
 private:
-    void setPlanetTheme(double rand1, double rand2, double rand3, double rand4, int thmSeed);
-    void generateVeins();
+    const ThemeProto *setPlanetTheme(double rand1, double rand2, double rand3, double rand4, int thmSeed);
+    void generateVeins(const ThemeProto *themeProto);
 
     std::unique_ptr<VeinAmountSummary> veinAmountData;
     TerrainDigest veinTerrainDigest;

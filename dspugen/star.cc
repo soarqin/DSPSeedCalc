@@ -54,7 +54,7 @@ void Star::releaseThread() {
 
 Star::~Star() {
     for (auto *p: planets) {
-        p->release();
+        if (p) p->release();
     }
 }
 
@@ -117,16 +117,20 @@ Star *Star::createStar(Galaxy *galaxy,
     dotNet35Random.next();
     star->planetGenSeed = dotNet35Random.next();
     star->position = pos;
-    auto distance = float(pos.magnitude());
-    auto distanceFactor = distance / 32.0f;
-    if (distanceFactor > 1.0f) {
-        distanceFactor = util::mathfLog(distanceFactor) + 1.0f;
-        distanceFactor = util::mathfLog(distanceFactor) + 1.0f;
-        distanceFactor = util::mathfLog(distanceFactor) + 1.0f;
-        distanceFactor = util::mathfLog(distanceFactor) + 1.0f;
-        distanceFactor = util::mathfLog(distanceFactor) + 1.0f;
+    if (pos.x == 0.0 && pos.y == 0.0 && pos.z == 0.0) {
+        star->resourceCoef = 0.6f;
+    } else {
+        auto distance = float(pos.magnitude());
+        auto distanceFactor = distance / 32.0f;
+        if (distanceFactor > 1.0f) {
+            distanceFactor = util::mathfLog(distanceFactor) + 1.0f;
+            distanceFactor = util::mathfLog(distanceFactor) + 1.0f;
+            distanceFactor = util::mathfLog(distanceFactor) + 1.0f;
+            distanceFactor = util::mathfLog(distanceFactor) + 1.0f;
+            distanceFactor = util::mathfLog(distanceFactor) + 1.0f;
+        }
+        star->resourceCoef = util::mathfPow(7.0f, distanceFactor) * 0.6f;
     }
-    star->resourceCoef = util::mathfPow(7.0f, distanceFactor) * 0.6f;
 
     util::DotNet35Random dotNet35Random2(seed3);
     auto num2 = dotNet35Random2.nextDouble();
@@ -137,30 +141,6 @@ Star *Star::createStar(Galaxy *galaxy,
     auto num5 = (dotNet35Random2.nextDouble() - 0.5) * 0.2;
     auto num6 = dotNet35Random2.nextDouble() * 0.2 + 0.9;
     auto num7 = dotNet35Random2.nextDouble() * 0.4 - 0.2;
-    auto num8 = std::pow(2.0, num7);
-    auto num9 = util::lerp(-0.98f, 0.88f, star->level);
-    num9 = num9 >= 0.0f ? num9 + 0.65f : num9 - 0.65f;
-    auto standardDeviation = 0.33f;
-    if (needtype == EStarType::GiantStar) {
-        num9 = num7 > -0.08 ? -1.5f : 1.6f;
-        standardDeviation = 0.3f;
-    }
-
-    float num10;
-    switch (needSpectr) {
-        case ESpectrType::M:
-            num10 = -3.0f;
-            break;
-        case ESpectrType::O:
-            num10 = 3.0f;
-            break;
-        default:
-            num10 = randNormal(num9, standardDeviation, num2, num3);
-            break;
-    }
-
-    num10 = num10 <= 0.0f ? num10 * 1.0f : num10 * 2.0f;
-    num10 = flt(dbl(std::clamp(num10, -2.4f, 4.65f)) + dbl(float(num5)) + 1.0);
     switch (needtype) {
         case EStarType::BlackHole:
             star->mass = flt(18.0 + dbl(float(num2 * num3)) * 30.0);
@@ -171,9 +151,31 @@ Star *Star::createStar(Galaxy *galaxy,
         case EStarType::WhiteDwarf:
             star->mass = flt(1.0 + dbl(float(num3)) * 5.0);
             break;
-        default:
+        default: {
+            auto num9 = util::lerp(-0.98f, 0.88f, star->level);
+            num9 = num9 >= 0.0f ? num9 + 0.65f : num9 - 0.65f;
+            auto standardDeviation = 0.33f;
+            if (needtype == EStarType::GiantStar) {
+                num9 = num7 > -0.08 ? -1.5f : 1.6f;
+                standardDeviation = 0.3f;
+            }
+            float num10;
+            switch (needSpectr) {
+                case ESpectrType::M:
+                    num10 = -3.0f;
+                    break;
+                case ESpectrType::O:
+                    num10 = 3.0f;
+                    break;
+                default:
+                    num10 = randNormal(num9, standardDeviation, num2, num3);
+                    break;
+            }
+            num10 = num10 <= 0.0f ? num10 * 1.0f : num10 * 2.0f;
+            num10 = flt(dbl(std::clamp(num10, -2.4f, 4.65f)) + dbl(float(num5)) + 1.0);
             star->mass = util::mathfPow(2.0f, num10);
             break;
+        }
     }
 
     // The giant branch used to overwrite this assignment with the same expression and a
@@ -233,7 +235,11 @@ Star *Star::createStar(Galaxy *galaxy,
     star->color = util::clamp01(flt((dbl(float(num13)) + 3.5) * dbl(0.2f)));
     star->classFactor = float(num13);
     star->luminosity = util::mathfPow(num12, 0.7f);
-    star->radius = std::pow(star->mass, 0.4) * num8;
+    // setStarAge overwrites radius completely when age is in [0.96, 1.0).
+    if (!(star->age >= 0.96f && star->age < 1.0f)) {
+        auto num8 = std::pow(2.0, num7);
+        star->radius = std::pow(star->mass, 0.4) * num8;
+    }
 /*
     star->acdiskRadius = 0.0f;
 */

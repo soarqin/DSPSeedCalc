@@ -32,6 +32,7 @@ enum : int {
 template<typename T>
 class ProtoSet {
 private:
+    std::vector<int> denseDataIndices;
     std::unordered_map<int, int> dataIndices;
     std::unordered_map<std::string, int> nameIndices;
 
@@ -40,7 +41,7 @@ public:
 
 public:
     inline const T *operator[](int index) const {
-        return dataArray[index];
+        return &dataArray[index];
     }
 
     inline void init(int length) {
@@ -48,6 +49,10 @@ public:
     }
 
     inline const T *select(int id) const {
+        if (id >= 0 && static_cast<std::size_t>(id) < denseDataIndices.size()) {
+            const int idx = denseDataIndices[static_cast<std::size_t>(id)];
+            return idx < 0 ? nullptr : &dataArray[static_cast<std::size_t>(idx)];
+        }
         auto ite = dataIndices.find(id);
         if (ite == dataIndices.end()) { return nullptr; }
         return &dataArray[ite->second];
@@ -60,11 +65,24 @@ public:
     }
 
     inline void onLoaded() {
+        denseDataIndices.clear();
         dataIndices.clear();
         nameIndices.clear();
         auto count = static_cast<int>(dataArray.size());
+        int maxDenseId = -1;
         for (int i = 0; i < count; ++i) {
-            dataIndices[dataArray[i].id] = i;
+            if (dataArray[i].id >= 0 && dataArray[i].id <= 65535 &&
+                dataArray[i].id > maxDenseId)
+                maxDenseId = dataArray[i].id;
+        }
+        if (maxDenseId >= 0)
+            denseDataIndices.assign(static_cast<std::size_t>(maxDenseId + 1), -1);
+        for (int i = 0; i < count; ++i) {
+            const int id = dataArray[i].id;
+            if (id >= 0 && static_cast<std::size_t>(id) < denseDataIndices.size())
+                denseDataIndices[static_cast<std::size_t>(id)] = i;
+            else
+                dataIndices[id] = i;
             nameIndices[dataArray[i].name] = i;
         }
     }

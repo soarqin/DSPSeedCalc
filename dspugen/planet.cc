@@ -81,7 +81,8 @@ void Planet::reset() {
     modY = 0.0;
     waterHeight = 0.0f;
     waterItemId = 0;
-    veinAmountData.reset();
+    // Keep veinAmountData allocated for reuse across pooled planets;
+    // veinAmountResult == NotGenerated already hides stale data.
     veinTerrainDigest = {};
     veinTerrainDigestReady = false;
     veinAmountResult = VeinAmountGenerationResult::NotGenerated;
@@ -105,8 +106,6 @@ VeinAmountGenerationResult Planet::ensureVeinAmounts(
                                   includeTerrainDigest);
     veinTerrainDigestReady = includeTerrainDigest &&
         veinAmountResult == VeinAmountGenerationResult::Generated;
-    if (veinAmountResult != VeinAmountGenerationResult::Generated)
-        veinAmountData.reset();
     return veinAmountResult;
 }
 
@@ -314,8 +313,8 @@ Planet *Planet::create(Star *star, int index, int orbitAround, int orbitIndex, i
     }
 
     planet->luminosity = util::mathfRound(planet->luminosity * 100.0f) / 100.0f;
-    planet->setPlanetTheme(rand, rand2, rand3, rand4, themeSeed);
-    planet->generateVeins();
+    const auto *themeProto = planet->setPlanetTheme(rand, rand2, rand3, rand4, themeSeed);
+    planet->generateVeins(themeProto);
     return planet;
 }
 
@@ -356,9 +355,22 @@ void Planet::generateGas() {
 */
 }
 
-void Planet::setPlanetTheme(double rand1, double rand2, double rand3, double rand4, int thmSeed) {
-    static thread_local std::vector<int> tmpTheme;
-    tmpTheme.clear();
+const ThemeProto *Planet::setPlanetTheme(double rand1, double rand2, double rand3, double rand4, int thmSeed) {
+    int stackThemes[64];
+    std::vector<int> heapThemes;
+    int *tmpThemeData = stackThemes;
+    int tmpThemeCount = 0;
+    const bool useStack = themeProtoSet.dataArray.size() <= 64;
+    if (!useStack) heapThemes.reserve(themeProtoSet.dataArray.size());
+    auto pushTheme = [&](int themeId) {
+        if (useStack) {
+            tmpThemeData[tmpThemeCount++] = themeId;
+        } else {
+            heapThemes.emplace_back(themeId);
+            tmpThemeData = heapThemes.data();
+            tmpThemeCount = static_cast<int>(heapThemes.size());
+        }
+    };
     this->themeSeed = thmSeed;
     const auto &candidates = star->index == 0 && type == EPlanetType::Ocean
                              ? themeProtoSet.birthCandidates()
@@ -392,10 +404,10 @@ void Planet::setPlanetTheme(double rand1, double rand2, double rand3, double ran
                     break;
                 }
 
-        if (flag) tmpTheme.emplace_back(themeProto.id);
+        if (flag) pushTheme(themeProto.id);
     }
 
-    if (tmpTheme.empty())
+    if (tmpThemeCount == 0)
         for (auto candidate: themeProtoSet.desertCandidates()) {
             DSP_INSTRUMENT(++util::instrumentation::local().themeRowsExamined);
             const auto &themeProto2 = themeProtoSet.dataArray[static_cast<std::size_t>(candidate)];
@@ -407,18 +419,17 @@ void Planet::setPlanetTheme(double rand1, double rand2, double rand3, double ran
                         break;
                     }
 
-            if (flag2) tmpTheme.emplace_back(themeProto2.id);
+            if (flag2) pushTheme(themeProto2.id);
         }
 
-    if (tmpTheme.empty())
+    if (tmpThemeCount == 0)
         for (auto candidate: themeProtoSet.desertCandidates()) {
             DSP_INSTRUMENT(++util::instrumentation::local().themeRowsExamined);
             const auto &themeProto3 = themeProtoSet.dataArray[static_cast<std::size_t>(candidate)];
-            if (themeProto3.planetType == static_cast<int>(EPlanetType::Desert)) tmpTheme.emplace_back(themeProto3.id);
+            if (themeProto3.planetType == static_cast<int>(EPlanetType::Desert)) pushTheme(themeProto3.id);
         }
 
-    auto tmpThemeCount = static_cast<int>(tmpTheme.size());
-    theme = tmpTheme[static_cast<int>(rand1 * tmpThemeCount) % tmpThemeCount];
+    theme = tmpThemeData[static_cast<int>(rand1 * tmpThemeCount) % tmpThemeCount];
     const auto *themeProto4 = themeProtoSet.select(theme);
     algoId = 0;
     if (themeProto4 != nullptr && !themeProto4->algos.empty()) {
@@ -428,7 +439,7 @@ void Planet::setPlanetTheme(double rand1, double rand2, double rand3, double ran
         modY = themeProto4->modY.x + rand4 * (themeProto4->modY.y - themeProto4->modY.x);
     }
 
-    if (themeProto4 == nullptr) return;
+    if (themeProto4 == nullptr) return nullptr;
     type = static_cast<EPlanetType>(themeProto4->planetType);
     // UniverseGen scans only the birth star's planets, in index order, and keeps
     // the first Birth-distribute theme it finds.  Planets are created in index
@@ -441,12 +452,22 @@ void Planet::setPlanetTheme(double rand1, double rand2, double rand3, double ran
         galaxy->birthPlanetId = id;
     waterHeight = themeProto4->waterHeight;
     waterItemId = themeProto4->waterItemId;
+    return themeProto4;
 }
 
-void Planet::generateVeins() {
-    if (algoId >= 1 && algoId <= 13) {
-        const auto *themeProto = themeProtoSet.select(theme);
+void Planet::generateVeins(const ThemeProto *themeProto) {
+    if (algoId >= 1 && algoId <= 14) {
+        if (themeProto == nullptr) themeProto = themeProtoSet.select(theme);
         if (themeProto == nullptr) return;
+        memcpy(&veinSpot[1], &themeProto->veinSpot[0], sizeof(int) * std::min(14, static_cast<int>(themeProto->veinSpot.size())));
+
+        const bool hasStarBonus =
+            star->type == EStarType::WhiteDwarf ||
+            star->type == EStarType::NeutronStar ||
+            star->type == EStarType::BlackHole;
+        const auto rareVeinsSize = static_cast<int>(themeProto->rareVeins.size());
+        if (!hasStarBonus && rareVeinsSize == 0) return;
+
         util::DotNet35Random dotNet35Random(seed);
         dotNet35Random.next();
         dotNet35Random.next();
@@ -457,8 +478,6 @@ void Planet::generateVeins() {
         dotNet35Random.next();
         // => util::DotNet35Random dotNet35Random2(dotNet35Random.next());
 
-        // auto num = 2.1f / radius;
-        memcpy(&veinSpot[1], &themeProto->veinSpot[0], sizeof(int) * std::min(14, static_cast<int>(themeProto->veinSpot.size())));
         auto p = 1.0f;
         auto spectr = star->spectr;
         switch (star->type) {
@@ -535,18 +554,20 @@ void Planet::generateVeins() {
             }
         }
 
-        auto rareVeinsSize = static_cast<int>(themeProto->rareVeins.size());
         for (auto n = 0; n < rareVeinsSize; n++) {
+            const auto baseOffset = static_cast<std::size_t>(n) * 4;
+            if (baseOffset + 2 >= themeProto->rareSettings.size()) break;
             DSP_INSTRUMENT(++util::instrumentation::local().rareVeinRolls);
             auto num2 = themeProto->rareVeins[n];
-            auto num3 = themeProto->rareSettings[star->index == 0 ? (n * 4) : (n * 4 + 1)];
-            auto num4 = themeProto->rareSettings[n * 4 + 2];
+            auto num3 = themeProto->rareSettings[star->index == 0 ? baseOffset : (baseOffset + 1)];
+            auto num4 = themeProto->rareSettings[baseOffset + 2];
             num3 = 1.0f - util::mathfPow(1.0f - num3, p);
             if (dotNet35Random.nextDouble() >= double(num3)) continue;
-            veinSpot[num2]++;
+            const bool tracked = num2 > 0 && num2 < 15;
+            if (tracked) veinSpot[num2]++;
             for (auto num7 = 1; num7 < 12; num7++) {
                 if (dotNet35Random.nextDouble() >= double(num4)) break;
-                veinSpot[num2]++;
+                if (tracked) veinSpot[num2]++;
             }
         }
     }

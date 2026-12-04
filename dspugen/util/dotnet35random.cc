@@ -33,13 +33,16 @@ DotNet35Random::DotNet35Random(int seed) {
     seedArray[0] = 0;
     seedArray[55] = num;
     int num2 = 1;
+    int num3 = 0;
     for (int i = 1; i < 55; i++) {
-        int num3 = 21 * i % 55;
+        num3 += 21;
+        if (num3 >= 55) num3 -= 55;
         seedArray[num3] = num2;
-        num2 = num - num2;
+        int nextNum2 = num - num2;
         // Same wrap as `if (num2 < 0) num2 += MBIG`, without the unpredictable branch.
-        num2 += MBIG & -static_cast<int>(num2 < 0);
-        num = seedArray[num3];
+        nextNum2 += MBIG & -static_cast<int>(nextNum2 < 0);
+        num = num2;
+        num2 = nextNum2;
     }
 
     // The reference form is

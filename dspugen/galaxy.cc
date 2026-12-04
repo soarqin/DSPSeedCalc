@@ -41,14 +41,14 @@ constexpr double CELL_SCALE = 1.0 / MIN_DIST;
 // comparison against maxCount never stops the walk.
 constexpr std::size_t MAX_WALK_POINTS = 2048;
 
-// Open-addressed spatial hash, reused across seeds. Slots carry exact cell
-// coordinates, so two distinct cells can never be confused; the hash only chooses the
-// probe order. Points sharing a cell are chained through nextPoint, indexed by point
-// index, so no per-cell container is ever allocated. A per-seed stamp retires the whole
-// table in constant time instead of freeing and reallocating buckets.
+// Open-addressed 2D (x, z) spatial hash, reused across seeds. Because FLATTEN is
+// 0.18, galaxies are strongly flattened along y, so indexing by (x, z) cuts
+// CheckCollision from 27 cell probes to 9 while keeping the exact 3D distance
+// predicate unchanged (every point within minDist in 3D lies within minDist in
+// both x and z). Slots are 16 bytes (4 per cache line) and carry exact cell
+// coordinates so distinct cells are never confused.
 struct GridSlot {
     std::int32_t x = 0;
-    std::int32_t y = 0;
     std::int32_t z = 0;
     std::int32_t head = -1;
     std::uint32_t stamp = 0;
@@ -74,15 +74,16 @@ void Galaxy::releaseThread() {
 }
 
 // Cell coordinates stay tiny: the walk cannot move a point further than
-// MAX_STEP * 257 from the origin, so |coordinate| < 826 and |cell| < 414. int32 leaves
-// six orders of magnitude of headroom.
+// MAX_STEP * 257 from the origin, so |coordinate| < 826 and |cell| < 414.
+// Inline branchless floor avoids calling libm floor() on non-SSE4.1 builds.
 static inline std::int32_t cellCoord(double value) {
-    return static_cast<std::int32_t>(std::floor(value * CELL_SCALE));
+    const double scaled = value * CELL_SCALE;
+    const auto i = static_cast<std::int32_t>(scaled);
+    return i - static_cast<std::int32_t>(scaled < static_cast<double>(i));
 }
 
-static inline std::uint32_t cellHash(std::int32_t x, std::int32_t y, std::int32_t z) {
+static inline std::uint32_t cellHash(std::int32_t x, std::int32_t z) {
     auto hash = static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) * 0x9E3779B97F4A7C15ULL;
-    hash ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(y)) * 0xC2B2AE3D27D4EB4FULL;
     hash ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(z)) * 0x165667B19E3779F9ULL;
     hash ^= hash >> 29U;
     hash *= 0xBF58476D1CE4E5B9ULL;
@@ -107,71 +108,73 @@ static void ResetGrid(PositionScratch &scratch, std::size_t maxPoints) {
 }
 
 static void AddToGrid(PositionScratch &scratch, const VectorLF3 &point, std::int32_t index) {
-    auto cx = cellCoord(point.x);
-    auto cy = cellCoord(point.y);
-    auto cz = cellCoord(point.z);
-    auto slot = cellHash(cx, cy, cz) & scratch.mask;
+    const auto cx = cellCoord(point.x);
+    const auto cz = cellCoord(point.z);
+    auto slot = cellHash(cx, cz) & scratch.mask;
+    auto *gridData = scratch.grid.data();
+    const auto stamp = scratch.stamp;
+    const auto mask = scratch.mask;
     while (true) {
-        auto &entry = scratch.grid[slot];
-        if (entry.stamp != scratch.stamp) {
-            entry.stamp = scratch.stamp;
+        auto &entry = gridData[slot];
+        if (entry.stamp != stamp) {
+            entry.stamp = stamp;
             entry.x = cx;
-            entry.y = cy;
             entry.z = cz;
             entry.head = index;
             scratch.nextPoint[static_cast<std::size_t>(index)] = -1;
             return;
         }
-        if (entry.x == cx && entry.y == cy && entry.z == cz) {
+        if (entry.x == cx && entry.z == cz) {
             scratch.nextPoint[static_cast<std::size_t>(index)] = entry.head;
             entry.head = index;
             return;
         }
-        slot = (slot + 1) & scratch.mask;
+        slot = (slot + 1) & mask;
     }
 }
 
 // The result is an existential test: whether any already accepted point lies closer
 // than minDist. That answer does not depend on the order the neighbours are visited,
 // so the indices are tested in place instead of being gathered and sorted first, and
-// the walk returns as soon as one point is close enough. The exact predicate is
-// unchanged, so the accepted position sequence is bit-identical; only the
-// collisionComparisons counter now reports actual comparisons rather than the size of
-// the candidate's neighbourhood.
+// the walk returns as soon as one point is close enough. The exact 3D predicate is
+// unchanged, so the accepted position sequence is bit-identical.
 static bool CheckCollision(const std::vector<VectorLF3> &pts, const VectorLF3 &pt,
                            double minDist, const PositionScratch &scratch) {
-    double sqrDist = minDist * minDist;
-    auto bx = cellCoord(pt.x);
-    auto by = cellCoord(pt.y);
-    auto bz = cellCoord(pt.z);
+    const double sqrDist = minDist * minDist;
+    const auto bx = cellCoord(pt.x);
+    const auto bz = cellCoord(pt.z);
+    const auto *gridData = scratch.grid.data();
+    const auto *nextData = scratch.nextPoint.data();
+    const auto *ptsData = pts.data();
+    const auto stamp = scratch.stamp;
+    const auto mask = scratch.mask;
     for (std::int32_t x = bx - 1; x <= bx + 1; ++x)
-        for (std::int32_t y = by - 1; y <= by + 1; ++y)
-            for (std::int32_t z = bz - 1; z <= bz + 1; ++z) {
-                auto slot = cellHash(x, y, z) & scratch.mask;
-                while (true) {
-                    const auto &entry = scratch.grid[slot];
-                    if (entry.stamp != scratch.stamp) break;
-                    if (entry.x == x && entry.y == y && entry.z == z) {
-                        for (auto index = entry.head; index >= 0;
-                             index = scratch.nextPoint[static_cast<std::size_t>(index)]) {
-                            DSP_INSTRUMENT(++util::instrumentation::local().collisionComparisons);
-                            const auto &pt2 = pts[static_cast<std::size_t>(index)];
-                            double dx = pt.x - pt2.x;
-                            if (std::abs(dx) >= minDist) continue;
-                            double dy = pt.y - pt2.y;
-                            if (std::abs(dy) >= minDist) continue;
-                            double dz = pt.z - pt2.z;
-                            if (std::abs(dz) >= minDist) continue;
-                            if (dx * dx + dy * dy + dz * dz < sqrDist) {
-                                DSP_INSTRUMENT(++util::instrumentation::local().collisionRejects);
-                                return true;
-                            }
+        for (std::int32_t z = bz - 1; z <= bz + 1; ++z) {
+            auto slot = cellHash(x, z) & mask;
+            while (true) {
+                const auto &entry = gridData[slot];
+                if (entry.stamp != stamp) break;
+                if (entry.x == x && entry.z == z) {
+                    for (auto index = entry.head; index >= 0;
+                         index = nextData[static_cast<std::size_t>(index)]) {
+                        DSP_INSTRUMENT(++util::instrumentation::local().collisionComparisons);
+                        const auto &pt2 = ptsData[static_cast<std::size_t>(index)];
+                        const double dx = pt.x - pt2.x;
+                        if (std::abs(dx) >= minDist) continue;
+                        const double dy = pt.y - pt2.y;
+                        if (std::abs(dy) >= minDist) continue;
+                        const double dz = pt.z - pt2.z;
+                        if (std::abs(dz) >= minDist) continue;
+                        if (dx * dx + dy * dy + dz * dz < sqrDist) {
+                            DSP_INSTRUMENT(++util::instrumentation::local().collisionRejects);
+                            return true;
                         }
-                        break;
                     }
-                    slot = (slot + 1) & scratch.mask;
+                    break;
                 }
+                slot = (slot + 1) & mask;
             }
+        }
     return false;
 }
 
@@ -297,6 +300,19 @@ bool Galaxy::hasStarName(const std::string &name) const {
 
 void Galaxy::addStarName(const std::string &name) {
     starNameHashes.emplace_back(std::hash<std::string>{}(name));
+}
+
+bool Galaxy::tryAddStarName(const std::string &name) {
+    const auto hash = std::hash<std::string>{}(name);
+    const auto count = starNameHashes.size();
+    const auto *hashes = starNameHashes.data();
+    for (std::size_t i = 0; i < count; ++i) {
+        if (hashes[i] != hash) continue;
+        const auto *star = stars[i];
+        if (star != nullptr && star->name == name) return false;
+    }
+    starNameHashes.emplace_back(hash);
+    return true;
 }
 
 void Galaxy::reset() {

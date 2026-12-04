@@ -59,7 +59,7 @@ public:
 
     float mass = 1.0f;
     float lifetime = 50.0f;
-    float age;
+    float age = 0.0f;
     float temperature = 8500.0f;
     float luminosity = 1.0f;
     float radius = 1.0f;
@@ -69,8 +69,8 @@ public:
     float dysonRadius = 10.0f;
 
     VectorLF3 position;
-    float color;
-    float classFactor;
+    float color = 0.0f;
+    float classFactor = 0.0f;
     float resourceCoef = 0.0f;
     float habitableRadiusSqrt = 0.0f;
 /*
