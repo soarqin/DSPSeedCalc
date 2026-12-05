@@ -34,8 +34,12 @@ endif()
 # consumer compiles parity-sensitive arithmetic into its own translation unit and
 # needs the same strict floating-point contract. Plugins do not link dspugen; they
 # get these options from dsp_plugin_abi in cli/CMakeLists.txt.
-if(MSVC)
-    target_compile_options(dspugen PUBLIC /fp:strict)
+if(EMSCRIPTEN)
+    # Fixed-width WASM SIMD128 is IEEE-754 deterministic (do not enable relaxed-simd).
+    target_compile_options(dspugen PUBLIC -fno-fast-math -ffp-contract=off -msimd128)
+elseif(MSVC)
+    target_compile_options(dspugen PUBLIC /fp:strict /arch:AVX2)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(dspugen PUBLIC -fno-fast-math -ffp-contract=off)
+    # -mavx2 without -mfma, paired with -ffp-contract=off, preserves exact rounding.
+    target_compile_options(dspugen PUBLIC -fno-fast-math -ffp-contract=off -mavx2)
 endif()

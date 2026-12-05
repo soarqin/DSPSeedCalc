@@ -10,10 +10,12 @@ target_include_directories(dsp_plugin_abi INTERFACE
 # Plugins inline vectors.hh and util/maths.hh, so they must honour the same strict
 # floating-point contract as dspugen; they cannot inherit it by linking, because
 # linking the static library would duplicate the Prototype globals per plugin.
-if(MSVC)
-    target_compile_options(dsp_plugin_abi INTERFACE /fp:strict)
+if(EMSCRIPTEN)
+    target_compile_options(dsp_plugin_abi INTERFACE -fno-fast-math -ffp-contract=off -msimd128)
+elseif(MSVC)
+    target_compile_options(dsp_plugin_abi INTERFACE /fp:strict /arch:AVX2)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(dsp_plugin_abi INTERFACE -fno-fast-math -ffp-contract=off)
+    target_compile_options(dsp_plugin_abi INTERFACE -fno-fast-math -ffp-contract=off -mavx2)
 endif()
 
 add_project(DSPSeedCalc EXECUTABLE
