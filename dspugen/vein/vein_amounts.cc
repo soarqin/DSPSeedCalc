@@ -17,6 +17,13 @@
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define DSP_HAS_AVX2 1
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#define DSP_HAS_WASM_SIMD 1
+#endif
 
 namespace dspugen {
 
@@ -251,8 +258,19 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
                                             static_cast<double>(planet.radius));
 
     std::array<Vector3, 512> veinVectors;
+    alignas(32) std::array<float, 512> veinX;
+    alignas(32) std::array<float, 512> veinY;
+    alignas(32) std::array<float, 512> veinZ;
     std::array<int, 512> veinTypes;
     std::size_t veinGroupCount = 0;
+
+    auto pushVeinGroup = [&](const Vector3 &v, int t) {
+        veinVectors[veinGroupCount] = v;
+        veinX[veinGroupCount] = v.x;
+        veinY[veinGroupCount] = v.y;
+        veinZ[veinGroupCount] = v.z;
+        veinTypes[veinGroupCount++] = t;
+    };
 
     Vector3 birthPoint;
     if (birth) {
@@ -265,10 +283,8 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
             birthPoint = points.birthPoint;
             birthPoint.normalize();
             birthPoint = birthPoint * 0.75f;
-            veinVectors[veinGroupCount] = points.resourcePoint0;
-            veinTypes[veinGroupCount++] = static_cast<int>(EVeinType::Iron);
-            veinVectors[veinGroupCount] = points.resourcePoint1;
-            veinTypes[veinGroupCount++] = static_cast<int>(EVeinType::Copper);
+            pushVeinGroup(points.resourcePoint0, static_cast<int>(EVeinType::Iron));
+            pushVeinGroup(points.resourcePoint1, static_cast<int>(EVeinType::Copper));
         }
     } else {
         birthPoint = {
@@ -302,10 +318,12 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
             bool accepted = false;
             int retries = 0;
             while (++retries <= 200) {
+                double r3[3];
+                placementRandom.nextDouble3(r3);
                 center = {
-                    static_cast<float>(placementRandom.nextDouble()) * 2.0f - 1.0f,
-                    static_cast<float>(placementRandom.nextDouble()) * 2.0f - 1.0f,
-                    static_cast<float>(placementRandom.nextDouble()) * 2.0f - 1.0f};
+                    static_cast<float>(r3[0]) * 2.0f - 1.0f,
+                    static_cast<float>(r3[1]) * 2.0f - 1.0f,
+                    static_cast<float>(r3[2]) * 2.0f - 1.0f};
                 if (!isOil) center = center + birthPoint;
                 center.normalize();
                 // Check spacing against existing clusters before querying
@@ -313,11 +331,78 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
                 // rejecting colliding candidates first avoids expensive lazy
                 // vertex evaluations whose result would be discarded.
                 bool tooClose = false;
-                for (std::size_t k = 0; k < veinGroupCount; ++k) {
-                    if (static_cast<double>((veinVectors[k] - center).sqrMagnitude()) <
-                        threshold) {
-                        tooClose = true;
-                        break;
+                std::size_t k = 0;
+#if defined(DSP_HAS_AVX2)
+                if (veinGroupCount >= 4) {
+                    const __m128 cx = _mm_set1_ps(center.x);
+                    const __m128 cy = _mm_set1_ps(center.y);
+                    const __m128 cz = _mm_set1_ps(center.z);
+                    const __m256d vThresh = _mm256_set1_pd(threshold);
+                    for (; k + 3 < veinGroupCount; k += 4) {
+                        const __m128 fx = _mm_sub_ps(_mm_loadu_ps(veinX.data() + k), cx);
+                        const __m128 fy = _mm_sub_ps(_mm_loadu_ps(veinY.data() + k), cy);
+                        const __m128 fz = _mm_sub_ps(_mm_loadu_ps(veinZ.data() + k), cz);
+                        const __m256d dx = _mm256_cvtps_pd(fx);
+                        const __m256d dy = _mm256_cvtps_pd(fy);
+                        const __m256d dz = _mm256_cvtps_pd(fz);
+                        const __m256d d2 = _mm256_add_pd(
+                            _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                            _mm256_mul_pd(dz, dz));
+                        // Match (double)(float)sqrMagnitudeDouble() < threshold.
+                        const __m256d d2f = _mm256_cvtps_pd(_mm256_cvtpd_ps(d2));
+                        if (_mm256_movemask_pd(_mm256_cmp_pd(d2f, vThresh, _CMP_LT_OQ)) != 0) {
+                            tooClose = true;
+                            break;
+                        }
+                    }
+                }
+#elif defined(DSP_HAS_WASM_SIMD)
+                if (veinGroupCount >= 4) {
+                    const v128_t cx = wasm_f32x4_splat(center.x);
+                    const v128_t cy = wasm_f32x4_splat(center.y);
+                    const v128_t cz = wasm_f32x4_splat(center.z);
+                    const v128_t vThresh = wasm_f64x2_splat(threshold);
+                    for (; k + 3 < veinGroupCount; k += 4) {
+                        const v128_t fx = wasm_f32x4_sub(wasm_v128_load(veinX.data() + k), cx);
+                        const v128_t fy = wasm_f32x4_sub(wasm_v128_load(veinY.data() + k), cy);
+                        const v128_t fz = wasm_f32x4_sub(wasm_v128_load(veinZ.data() + k), cz);
+                        const v128_t dx0 = wasm_f64x2_promote_low_f32x4(fx);
+                        const v128_t dy0 = wasm_f64x2_promote_low_f32x4(fy);
+                        const v128_t dz0 = wasm_f64x2_promote_low_f32x4(fz);
+                        const v128_t d2_0 = wasm_f64x2_add(
+                            wasm_f64x2_add(wasm_f64x2_mul(dx0, dx0), wasm_f64x2_mul(dy0, dy0)),
+                            wasm_f64x2_mul(dz0, dz0));
+                        const v128_t d2f0 = wasm_f64x2_promote_low_f32x4(
+                            wasm_f32x4_demote_f64x2_zero(d2_0));
+                        if (wasm_i64x2_bitmask(wasm_f64x2_lt(d2f0, vThresh)) != 0) {
+                            tooClose = true;
+                            break;
+                        }
+                        const v128_t dx1 = wasm_f64x2_promote_low_f32x4(
+                            wasm_i32x4_shuffle(fx, fx, 2, 3, 2, 3));
+                        const v128_t dy1 = wasm_f64x2_promote_low_f32x4(
+                            wasm_i32x4_shuffle(fy, fy, 2, 3, 2, 3));
+                        const v128_t dz1 = wasm_f64x2_promote_low_f32x4(
+                            wasm_i32x4_shuffle(fz, fz, 2, 3, 2, 3));
+                        const v128_t d2_1 = wasm_f64x2_add(
+                            wasm_f64x2_add(wasm_f64x2_mul(dx1, dx1), wasm_f64x2_mul(dy1, dy1)),
+                            wasm_f64x2_mul(dz1, dz1));
+                        const v128_t d2f1 = wasm_f64x2_promote_low_f32x4(
+                            wasm_f32x4_demote_f64x2_zero(d2_1));
+                        if (wasm_i64x2_bitmask(wasm_f64x2_lt(d2f1, vThresh)) != 0) {
+                            tooClose = true;
+                            break;
+                        }
+                    }
+                }
+#endif
+                if (!tooClose) {
+                    for (; k < veinGroupCount; ++k) {
+                        if (static_cast<double>((veinVectors[k] - center).sqrMagnitude()) <
+                            threshold) {
+                            tooClose = true;
+                            break;
+                        }
                     }
                 }
                 if (tooClose) continue;
@@ -339,8 +424,7 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
                 break;
             }
             if (accepted) {
-                veinVectors[veinGroupCount] = center;
-                veinTypes[veinGroupCount++] = type;
+                pushVeinGroup(center, type);
             }
         }
     }
@@ -349,6 +433,10 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
     constexpr Vector3 right{1.0f, 0.0f, 0.0f};
     constexpr Vector3 forward{0.0f, 0.0f, 1.0f};
     static thread_local std::vector<Vector2> points;
+    static thread_local std::vector<float> ptsX;
+    static thread_local std::vector<float> ptsY;
+    static thread_local std::vector<Vector3> nodePositions;
+    static thread_local std::vector<float> nodeHeights;
     bool hasOilResourceScale = false;
     float oilResourceScale = 0.0f;
     for (std::size_t group = 0; group < veinGroupCount; ++group) {
@@ -356,7 +444,11 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
         auto index = static_cast<std::size_t>(type);
         const bool isOil = (type == static_cast<int>(EVeinType::Oil));
         points.clear();
+        ptsX.clear();
+        ptsY.clear();
         points.emplace_back(Vector2{});
+        ptsX.push_back(0.0f);
+        ptsY.push_back(0.0f);
         auto count = util::mathfRoundToInt(
             veinCount[index] * static_cast<float>(placementRandom.next(20, 25)));
         if (isOil) count = 1;
@@ -379,13 +471,67 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
                     direction = direction.normalized();
                     auto point = points[i] + direction;
                     bool duplicate = false;
-                    for (const auto &old: points) {
-                        if ((old - point).sqrMagnitude() < 0.85f) {
-                            duplicate = true;
-                            break;
+                    const std::size_t pCount = points.size();
+                    std::size_t j = 0;
+#if defined(DSP_HAS_AVX2)
+                    if (pCount >= 4) {
+                        const __m128 px = _mm_set1_ps(point.x);
+                        const __m128 py = _mm_set1_ps(point.y);
+                        const __m128 v085 = _mm_set1_ps(0.85f);
+                        for (; j + 3 < pCount; j += 4) {
+                            const __m128 fx = _mm_sub_ps(_mm_loadu_ps(ptsX.data() + j), px);
+                            const __m128 fy = _mm_sub_ps(_mm_loadu_ps(ptsY.data() + j), py);
+                            const __m256d dx = _mm256_cvtps_pd(fx);
+                            const __m256d dy = _mm256_cvtps_pd(fy);
+                            const __m128 d2 = _mm256_cvtpd_ps(
+                                _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)));
+                            if (_mm_movemask_ps(_mm_cmplt_ps(d2, v085)) != 0) {
+                                duplicate = true;
+                                break;
+                            }
                         }
                     }
-                    if (!duplicate) points.emplace_back(point);
+#elif defined(DSP_HAS_WASM_SIMD)
+                    if (pCount >= 4) {
+                        const v128_t px = wasm_f32x4_splat(point.x);
+                        const v128_t py = wasm_f32x4_splat(point.y);
+                        const v128_t v085 = wasm_f32x4_splat(0.85f);
+                        for (; j + 3 < pCount; j += 4) {
+                            const v128_t fx = wasm_f32x4_sub(wasm_v128_load(ptsX.data() + j), px);
+                            const v128_t fy = wasm_f32x4_sub(wasm_v128_load(ptsY.data() + j), py);
+                            const v128_t dx0 = wasm_f64x2_promote_low_f32x4(fx);
+                            const v128_t dy0 = wasm_f64x2_promote_low_f32x4(fy);
+                            const v128_t d2_0 = wasm_f64x2_add(
+                                wasm_f64x2_mul(dx0, dx0), wasm_f64x2_mul(dy0, dy0));
+                            const v128_t dx1 = wasm_f64x2_promote_low_f32x4(
+                                wasm_i32x4_shuffle(fx, fx, 2, 3, 2, 3));
+                            const v128_t dy1 = wasm_f64x2_promote_low_f32x4(
+                                wasm_i32x4_shuffle(fy, fy, 2, 3, 2, 3));
+                            const v128_t d2_1 = wasm_f64x2_add(
+                                wasm_f64x2_mul(dx1, dx1), wasm_f64x2_mul(dy1, dy1));
+                            const v128_t d2 = wasm_i32x4_shuffle(
+                                wasm_f32x4_demote_f64x2_zero(d2_0),
+                                wasm_f32x4_demote_f64x2_zero(d2_1), 0, 1, 4, 5);
+                            if (wasm_i32x4_bitmask(wasm_f32x4_lt(d2, v085)) != 0) {
+                                duplicate = true;
+                                break;
+                            }
+                        }
+                    }
+#endif
+                    if (!duplicate) {
+                        for (; j < pCount; ++j) {
+                            if ((points[j] - point).sqrMagnitude() < 0.85f) {
+                                duplicate = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!duplicate) {
+                        points.emplace_back(point);
+                        ptsX.push_back(point.x);
+                        ptsY.push_back(point.y);
+                    }
                 }
                 if (points.size() >= targetCount) break;
             }
@@ -419,11 +565,11 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
                           : 15000;
         auto minValue = amount - spread;
         auto maxValue = amount + spread + 1;
+        const auto nodeCount = points.size();
         if (!needNodeHeight) {
             // eraseVegetableAtPoint is a no-op and acceptsVeinNode is always
             // true, so basis rotation, node positions, and oil snapping are
             // dead; only the exact RNG sequence and node amounts remain.
-            const auto nodeCount = points.size();
             summary.nodeCount[index] += static_cast<std::uint32_t>(nodeCount);
             std::int64_t groupAmount = 0;
             for (std::size_t pIdx = 0; pIdx < nodeCount; ++pIdx) {
@@ -442,18 +588,25 @@ VeinAmountGenerationResult generateBaseSummary(const Planet &planet,
         // GenerateVeins uses the Unity operator here, not Maths.QRotate.
         const Vector3 basisRight = terrain::unityRotate(rotation, right);
         const Vector3 basisForward = terrain::unityRotate(rotation, forward);
-        for (const auto &point: points) {
+        nodePositions.resize(nodeCount);
+        nodeHeights.resize(nodeCount);
+        for (std::size_t pIdx = 0; pIdx < nodeCount; ++pIdx) {
+            const auto &point = points[pIdx];
             auto offset = (basisRight * point.x + basisForward * point.y) * spacing;
-            auto position = normalized + offset;
+            nodePositions[pIdx] = normalized + offset;
+        }
+        // Coalesce all unique missing lazy-terrain vertices across the entire
+        // cluster into one SIMD-wide terrain evaluation pass.
+        data.queryHeightsBatch(nodePositions.data(), nodeHeights.data(), nodeCount);
+        for (std::size_t pIdx = 0; pIdx < nodeCount; ++pIdx) {
             (void)placementRandom.next(modelIndex, modelIndex + modelCount);
             auto nodeAmount = util::mathfRoundToInt(static_cast<float>(
                 static_cast<double>(placementRandom.next(minValue, maxValue)) *
                 static_cast<double>(amountScale)));
             if (nodeAmount < 1) nodeAmount = 1;
-            data.eraseVegetableAtPoint(position);
-            const auto height = data.queryHeight(position);
+            data.eraseVegetableAtPoint(nodePositions[pIdx]);
             if (!vein_detail::acceptsVeinNode(
-                    planet.algoId, planet.waterItemId, height,
+                    planet.algoId, planet.waterItemId, nodeHeights[pIdx],
                     planet.radius, static_cast<EVeinType>(type)))
                 continue;
             ++summary.nodeCount[index];

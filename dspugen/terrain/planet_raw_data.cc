@@ -9,6 +9,13 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define DSP_HAS_AVX2 1
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#define DSP_HAS_WASM_SIMD 1
+#endif
 
 namespace dspugen::terrain {
 
@@ -310,26 +317,155 @@ void PlanetRawData::ensureLazyHeights(const int *indices, std::size_t count) {
         gen[static_cast<std::size_t>(indices[i])] = stamp;
 }
 
-float PlanetRawData::queryHeight(Vector3 value) {
+std::size_t PlanetRawData::collectHeightWindow(Vector3 value,
+                                               int *weightedIndices,
+                                               float *weightedDistances,
+                                               int *missing,
+                                               std::size_t &missingCount) {
     DSP_INSTRUMENT(++util::instrumentation::local().terrainHeightQueries);
     value.normalize();
     const int hash = positionHash(value);
     const int start = indexMapPtr[static_cast<std::size_t>(hash)];
-    const float radius = queryHeightRadius;
     const float radiusSquared = queryHeightRadiusSquared;
     const int rowStride = strideValue;
     const int len = dataLengthValue;
     const Vector3 *verts = vertexPtr;
-    const auto *gen = heightGeneration.data();
+    auto *gen = heightGeneration.data();
     const auto stamp = currentHeightGeneration;
     const bool lazy = lazyTerrainActive;
-    int missing[25];
-    int weightedIndices[25];
-    float weightedDistances[25];
-    std::size_t missingCount = 0;
     std::size_t weightedCount = 0;
     const bool interior =
         start - 1 - rowStride >= 0 && start + 3 + 3 * rowStride < len;
+#if defined(DSP_HAS_AVX2)
+    if (interior) {
+        const __m128 vValX = _mm_set1_ps(value.x);
+        const __m128 vValY = _mm_set1_ps(value.y);
+        const __m128 vValZ = _mm_set1_ps(value.z);
+        const __m128 vRadSq = _mm_set1_ps(radiusSquared);
+        alignas(16) float rowDist[5][8];
+        unsigned rowMask[5];
+        unsigned colMask = 0;
+        int rowBase = start - 1 - rowStride;
+        for (int jr = 0; jr < 5; ++jr, rowBase += rowStride) {
+            // Load 4 contiguous AoS Vector3s (48 bytes = 1 cache line) and
+            // transpose 4x3 in registers so each row touches only 1 L3 line.
+            const float *p = &verts[static_cast<std::size_t>(rowBase)].x;
+            const __m128 v0 = _mm_loadu_ps(p);      // [x0, y0, z0, x1]
+            const __m128 v1 = _mm_loadu_ps(p + 4);  // [y1, z1, x2, y2]
+            const __m128 v2 = _mm_loadu_ps(p + 8);  // [z2, x3, y3, z3]
+            const __m128 tx = _mm_shuffle_ps(v1, v2, _MM_SHUFFLE(1, 1, 2, 2));
+            const __m128 fx = _mm_sub_ps(_mm_shuffle_ps(v0, tx, _MM_SHUFFLE(2, 0, 3, 0)), vValX);
+            const __m128 ty0 = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(0, 0, 1, 1));
+            const __m128 ty1 = _mm_shuffle_ps(v1, v2, _MM_SHUFFLE(2, 2, 3, 3));
+            const __m128 fy = _mm_sub_ps(_mm_shuffle_ps(ty0, ty1, _MM_SHUFFLE(2, 0, 2, 0)), vValY);
+            const __m128 tz = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(1, 1, 2, 2));
+            const __m128 fz = _mm_sub_ps(_mm_shuffle_ps(tz, v2, _MM_SHUFFLE(3, 0, 2, 0)), vValZ);
+            const __m256d dx = _mm256_cvtps_pd(fx);
+            const __m256d dy = _mm256_cvtps_pd(fy);
+            const __m256d dz = _mm256_cvtps_pd(fz);
+            const __m256d d2 = _mm256_add_pd(
+                _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                _mm256_mul_pd(dz, dz));
+            const __m128 dist4 = _mm256_cvtpd_ps(d2);
+            unsigned m = static_cast<unsigned>(_mm_movemask_ps(
+                _mm_cmple_ps(dist4, vRadSq)));
+            if (m != 0) _mm_store_ps(rowDist[jr], dist4);
+            const float d4 =
+                (verts[static_cast<std::size_t>(rowBase + 4)] - value)
+                    .sqrMagnitude();
+            if (!(d4 > radiusSquared)) {
+                rowDist[jr][4] = d4;
+                m |= 16u;
+            }
+            rowMask[jr] = m;
+            colMask |= m;
+        }
+        // Emit hits in exact (i = -1..3 outer, j = -1..3 inner) order so
+        // weightSum / heightSum accumulation stays bit-identical.
+        for (int ic = 0; ic < 5; ++ic) {
+            if (!((colMask >> ic) & 1u)) continue;
+            int index = start + (ic - 1) - rowStride;
+            for (int jr = 0; jr < 5; ++jr, index += rowStride) {
+                if (!((rowMask[jr] >> ic) & 1u)) continue;
+                weightedIndices[weightedCount] = index;
+                weightedDistances[weightedCount] = rowDist[jr][ic];
+                ++weightedCount;
+                if (lazy && gen[static_cast<std::size_t>(index)] != stamp) {
+                    gen[static_cast<std::size_t>(index)] = stamp;
+                    missing[missingCount++] = index;
+                }
+            }
+        }
+    } else
+#elif defined(DSP_HAS_WASM_SIMD)
+    if (interior) {
+        const v128_t vValX = wasm_f32x4_splat(value.x);
+        const v128_t vValY = wasm_f32x4_splat(value.y);
+        const v128_t vValZ = wasm_f32x4_splat(value.z);
+        const v128_t vRadSq = wasm_f32x4_splat(radiusSquared);
+        float rowDist[5][5];
+        unsigned rowMask[5];
+        unsigned colMask = 0;
+        int rowBase = start - 1 - rowStride;
+        for (int jr = 0; jr < 5; ++jr, rowBase += rowStride) {
+            const float *p = &verts[static_cast<std::size_t>(rowBase)].x;
+            const v128_t v0 = wasm_v128_load(p);
+            const v128_t v1 = wasm_v128_load(p + 4);
+            const v128_t v2 = wasm_v128_load(p + 8);
+            const v128_t tx = wasm_i32x4_shuffle(v1, v2, 2, 2, 5, 5);
+            const v128_t fx = wasm_f32x4_sub(wasm_i32x4_shuffle(v0, tx, 0, 3, 4, 6), vValX);
+            const v128_t ty0 = wasm_i32x4_shuffle(v0, v1, 1, 1, 4, 4);
+            const v128_t ty1 = wasm_i32x4_shuffle(v1, v2, 3, 3, 6, 6);
+            const v128_t fy = wasm_f32x4_sub(wasm_i32x4_shuffle(ty0, ty1, 0, 2, 4, 6), vValY);
+            const v128_t tz = wasm_i32x4_shuffle(v0, v1, 2, 2, 5, 5);
+            const v128_t fz = wasm_f32x4_sub(wasm_i32x4_shuffle(tz, v2, 0, 2, 4, 7), vValZ);
+            const v128_t dx0 = wasm_f64x2_promote_low_f32x4(fx);
+            const v128_t dy0 = wasm_f64x2_promote_low_f32x4(fy);
+            const v128_t dz0 = wasm_f64x2_promote_low_f32x4(fz);
+            const v128_t d2_0 = wasm_f64x2_add(
+                wasm_f64x2_add(wasm_f64x2_mul(dx0, dx0), wasm_f64x2_mul(dy0, dy0)),
+                wasm_f64x2_mul(dz0, dz0));
+            const v128_t dx1 = wasm_f64x2_promote_low_f32x4(
+                wasm_i32x4_shuffle(fx, fx, 2, 3, 2, 3));
+            const v128_t dy1 = wasm_f64x2_promote_low_f32x4(
+                wasm_i32x4_shuffle(fy, fy, 2, 3, 2, 3));
+            const v128_t dz1 = wasm_f64x2_promote_low_f32x4(
+                wasm_i32x4_shuffle(fz, fz, 2, 3, 2, 3));
+            const v128_t d2_1 = wasm_f64x2_add(
+                wasm_f64x2_add(wasm_f64x2_mul(dx1, dx1), wasm_f64x2_mul(dy1, dy1)),
+                wasm_f64x2_mul(dz1, dz1));
+            const v128_t dist4 = wasm_i32x4_shuffle(
+                wasm_f32x4_demote_f64x2_zero(d2_0),
+                wasm_f32x4_demote_f64x2_zero(d2_1), 0, 1, 4, 5);
+            unsigned m = static_cast<unsigned>(
+                wasm_i32x4_bitmask(wasm_f32x4_le(dist4, vRadSq)));
+            if (m != 0) wasm_v128_store(rowDist[jr], dist4);
+            const float d4 =
+                (verts[static_cast<std::size_t>(rowBase + 4)] - value)
+                    .sqrMagnitude();
+            if (!(d4 > radiusSquared)) {
+                rowDist[jr][4] = d4;
+                m |= 16u;
+            }
+            rowMask[jr] = m;
+            colMask |= m;
+        }
+        for (int ic = 0; ic < 5; ++ic) {
+            if (!((colMask >> ic) & 1u)) continue;
+            int index = start + (ic - 1) - rowStride;
+            for (int jr = 0; jr < 5; ++jr, index += rowStride) {
+                if (!((rowMask[jr] >> ic) & 1u)) continue;
+                weightedIndices[weightedCount] = index;
+                weightedDistances[weightedCount] = rowDist[jr][ic];
+                ++weightedCount;
+                if (lazy && gen[static_cast<std::size_t>(index)] != stamp) {
+                    gen[static_cast<std::size_t>(index)] = stamp;
+                    missing[missingCount++] = index;
+                }
+            }
+        }
+    } else
+#endif
     if (interior) {
         for (int i = -1; i <= 3; ++i) {
             int index = start + i - rowStride;
@@ -341,8 +477,10 @@ float PlanetRawData::queryHeight(Vector3 value) {
                 weightedIndices[weightedCount] = index;
                 weightedDistances[weightedCount] = distance;
                 ++weightedCount;
-                if (lazy && gen[static_cast<std::size_t>(index)] != stamp)
+                if (lazy && gen[static_cast<std::size_t>(index)] != stamp) {
+                    gen[static_cast<std::size_t>(index)] = stamp;
                     missing[missingCount++] = index;
+                }
             }
         }
     } else {
@@ -357,25 +495,85 @@ float PlanetRawData::queryHeight(Vector3 value) {
                 weightedIndices[weightedCount] = index;
                 weightedDistances[weightedCount] = distance;
                 ++weightedCount;
-                if (lazy && gen[static_cast<std::size_t>(index)] != stamp)
+                if (lazy && gen[static_cast<std::size_t>(index)] != stamp) {
+                    gen[static_cast<std::size_t>(index)] = stamp;
                     missing[missingCount++] = index;
+                }
             }
         }
     }
-    if (lazy && weightedCount == 0 && gen[0] != stamp)
+    if (lazy && weightedCount == 0 && gen[0] != stamp) {
+        gen[0] = stamp;
         missing[missingCount++] = 0;
-    if (missingCount > 0)
-        ensureLazyHeights(missing, missingCount);
+    }
+    return weightedCount;
+}
 
+float PlanetRawData::computeWeightedHeight(const int *weightedIndices,
+                                           const float *weightedDistances,
+                                           std::size_t weightedCount) const {
     const auto *heights = heightValues.data();
     float weightSum = 0.0f;
     float heightSum = 0.0f;
-    const double radiusD = static_cast<double>(radius);
-    for (std::size_t i = 0; i < weightedCount; ++i) {
-        const int index = weightedIndices[i];
-        const float distance = weightedDistances[i];
-        // Each managed statement rounds once: the expression itself is
-        // evaluated in double.
+    const double radiusD = static_cast<double>(queryHeightRadius);
+    std::size_t wi = 0;
+#if defined(DSP_HAS_AVX2)
+    if (weightedCount >= 4) {
+        const __m256d vOne = _mm256_set1_pd(1.0);
+        const __m256d vRadD = _mm256_set1_pd(radiusD);
+        for (; wi + 3 < weightedCount; wi += 4) {
+            const __m256d d4 = _mm256_cvtps_pd(_mm_loadu_ps(weightedDistances + wi));
+            const __m256d sq = _mm256_cvtps_pd(_mm256_cvtpd_ps(_mm256_sqrt_pd(d4)));
+            const __m128 w4 = _mm256_cvtpd_ps(
+                _mm256_sub_pd(vOne, _mm256_div_pd(sq, vRadD)));
+            alignas(16) float weights[4];
+            _mm_store_ps(weights, w4);
+            for (std::size_t k = 0; k < 4; ++k) {
+                const float weight = weights[k];
+                const float height = static_cast<float>(static_cast<int>(
+                    heights[static_cast<std::size_t>(weightedIndices[wi + k])]));
+                weightSum = static_cast<float>(static_cast<double>(weightSum) +
+                                               static_cast<double>(weight));
+                heightSum = static_cast<float>(static_cast<double>(heightSum) +
+                                               static_cast<double>(height) *
+                                                   static_cast<double>(weight));
+            }
+        }
+    }
+#elif defined(DSP_HAS_WASM_SIMD)
+    if (weightedCount >= 2) {
+        const v128_t vOne = wasm_f64x2_splat(1.0);
+        const v128_t vRadD = wasm_f64x2_splat(radiusD);
+        for (; wi + 1 < weightedCount; wi += 2) {
+            const v128_t d2 = wasm_f64x2_make(
+                static_cast<double>(weightedDistances[wi]),
+                static_cast<double>(weightedDistances[wi + 1]));
+            const v128_t sq = wasm_f64x2_promote_low_f32x4(
+                wasm_f32x4_demote_f64x2_zero(wasm_f64x2_sqrt(d2)));
+            const v128_t w2 = wasm_f32x4_demote_f64x2_zero(
+                wasm_f64x2_sub(vOne, wasm_f64x2_div(sq, vRadD)));
+            const float w0 = wasm_f32x4_extract_lane(w2, 0);
+            const float w1 = wasm_f32x4_extract_lane(w2, 1);
+            const float h0 = static_cast<float>(static_cast<int>(
+                heights[static_cast<std::size_t>(weightedIndices[wi])]));
+            weightSum = static_cast<float>(static_cast<double>(weightSum) +
+                                           static_cast<double>(w0));
+            heightSum = static_cast<float>(static_cast<double>(heightSum) +
+                                           static_cast<double>(h0) *
+                                               static_cast<double>(w0));
+            const float h1 = static_cast<float>(static_cast<int>(
+                heights[static_cast<std::size_t>(weightedIndices[wi + 1])]));
+            weightSum = static_cast<float>(static_cast<double>(weightSum) +
+                                           static_cast<double>(w1));
+            heightSum = static_cast<float>(static_cast<double>(heightSum) +
+                                           static_cast<double>(h1) *
+                                               static_cast<double>(w1));
+        }
+    }
+#endif
+    for (; wi < weightedCount; ++wi) {
+        const int index = weightedIndices[wi];
+        const float distance = weightedDistances[wi];
         const float weight = static_cast<float>(
             1.0 - static_cast<double>(static_cast<float>(std::sqrt(
                       static_cast<double>(distance)))) /
@@ -394,6 +592,48 @@ float PlanetRawData::queryHeight(Vector3 value) {
     return static_cast<float>(static_cast<double>(heightSum) /
                               static_cast<double>(weightSum) *
                               static_cast<double>(0.01f));
+}
+
+float PlanetRawData::queryHeight(Vector3 value) {
+    int missing[25];
+    int weightedIndices[25];
+    float weightedDistances[25];
+    std::size_t missingCount = 0;
+    const std::size_t weightedCount = collectHeightWindow(
+        value, weightedIndices, weightedDistances, missing, missingCount);
+    if (missingCount > 0)
+        ensureLazyHeights(missing, missingCount);
+    return computeWeightedHeight(weightedIndices, weightedDistances, weightedCount);
+}
+
+void PlanetRawData::queryHeightsBatch(const Vector3 *positions,
+                                      float *outHeights,
+                                      std::size_t count) {
+    if (!lazyTerrainActive || count <= 1) {
+        for (std::size_t i = 0; i < count; ++i)
+            outHeights[i] = queryHeight(positions[i]);
+        return;
+    }
+    constexpr std::size_t kChunk = 32;
+    int batchIndices[kChunk][25];
+    float batchDists[kChunk][25];
+    std::uint8_t batchCounts[kChunk];
+    int missing[kChunk * 25];
+    for (std::size_t base = 0; base < count; base += kChunk) {
+        const std::size_t n = std::min(kChunk, count - base);
+        std::size_t missingCount = 0;
+        for (std::size_t p = 0; p < n; ++p) {
+            batchCounts[p] = static_cast<std::uint8_t>(collectHeightWindow(
+                positions[base + p], batchIndices[p], batchDists[p],
+                missing, missingCount));
+        }
+        if (missingCount > 0)
+            ensureLazyHeights(missing, missingCount);
+        for (std::size_t p = 0; p < n; ++p) {
+            outHeights[base + p] = computeWeightedHeight(
+                batchIndices[p], batchDists[p], batchCounts[p]);
+        }
+    }
 }
 
 }

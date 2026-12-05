@@ -6,7 +6,14 @@
 #include <array>
 #include <cmath>
 #include <cstring>
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define DSP_HAS_AVX2 1
+#define DSP_HAS_SSE2 1
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#define DSP_HAS_WASM_SIMD 1
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
 #define DSP_HAS_SSE2 1
 #endif
@@ -31,9 +38,16 @@ inline double zeroIfNegative(double testValue, double contrib) {
 // Branchless floor for finite coordinates in int range (used in 3D noise
 // where coordinates are 50/50 positive/negative around the origin).
 inline int fastFloorBranchless(double value) {
+#if defined(DSP_HAS_AVX2)
+    const __m128d v = _mm_set_sd(value);
+    return _mm_cvttsd_si32(_mm_floor_sd(v, v));
+#elif defined(DSP_HAS_WASM_SIMD)
+    return static_cast<int>(std::floor(value));
+#else
     const int i = static_cast<int>(value);
     const int adjust = (value < static_cast<double>(i)) ? 1 : 0;
     return i - adjust;
+#endif
 }
 
 const double F2 = 0.5 * (std::sqrt(3.0) - 1.0);
@@ -345,10 +359,415 @@ double SimplexNoise::Noise(double xin, double yin, double zin) const {
     return 32.696434 * (num35 + num37 + num39 + num41);
 }
 
+#if defined(DSP_HAS_AVX2)
+__m256d SimplexNoise::Noise4xVec(__m256d vx, __m256d vy, __m256d vz) const {
+    const __m256d vF3 = _mm256_set1_pd(F3);
+    const __m256d vG3 = _mm256_set1_pd(G3);
+    const __m256d vG3_2 = _mm256_set1_pd(G3_2);
+    const __m256d vG3_3 = _mm256_set1_pd(G3_3);
+    const __m256d vOne = _mm256_set1_pd(1.0);
+    const __m256d vZero = _mm256_setzero_pd();
+    const __m256d v06 = _mm256_set1_pd(0.6);
+
+    const __m256d vs = _mm256_mul_pd(_mm256_add_pd(_mm256_add_pd(vx, vy), vz), vF3);
+
+    const __m256d di = _mm256_floor_pd(_mm256_add_pd(vx, vs));
+    const __m256d dj = _mm256_floor_pd(_mm256_add_pd(vy, vs));
+    const __m256d dk = _mm256_floor_pd(_mm256_add_pd(vz, vs));
+
+    const __m128i vi = _mm256_cvttpd_epi32(di);
+    const __m128i vj = _mm256_cvttpd_epi32(dj);
+    const __m128i vk = _mm256_cvttpd_epi32(dk);
+
+    const __m128i vijk = _mm_add_epi32(_mm_add_epi32(vi, vj), vk);
+    const __m256d vt = _mm256_mul_pd(_mm256_cvtepi32_pd(vijk), vG3);
+
+    const __m256d rx0 = _mm256_sub_pd(vx, _mm256_sub_pd(di, vt));
+    const __m256d ry0 = _mm256_sub_pd(vy, _mm256_sub_pd(dj, vt));
+    const __m256d rz0 = _mm256_sub_pd(vz, _mm256_sub_pd(dk, vt));
+
+    const __m256d mxy = _mm256_cmp_pd(rx0, ry0, _CMP_GE_OQ);
+    const __m256d myz = _mm256_cmp_pd(ry0, rz0, _CMP_GE_OQ);
+    const __m256d mxz = _mm256_cmp_pd(rx0, rz0, _CMP_GE_OQ);
+
+    const __m256d di1 = _mm256_and_pd(_mm256_and_pd(mxy, mxz), vOne);
+    const __m256d dj1 = _mm256_and_pd(_mm256_andnot_pd(mxy, myz), vOne);
+    const __m256d dk1 = _mm256_andnot_pd(_mm256_or_pd(mxz, myz), vOne);
+    const __m256d di2 = _mm256_and_pd(_mm256_or_pd(mxy, mxz), vOne);
+    const __m256d dj2 = _mm256_andnot_pd(_mm256_andnot_pd(myz, mxy), vOne);
+    const __m256d dk2 = _mm256_andnot_pd(_mm256_and_pd(mxz, myz), vOne);
+
+    const __m256d rx1 = _mm256_add_pd(_mm256_sub_pd(rx0, di1), vG3);
+    const __m256d ry1 = _mm256_add_pd(_mm256_sub_pd(ry0, dj1), vG3);
+    const __m256d rz1 = _mm256_add_pd(_mm256_sub_pd(rz0, dk1), vG3);
+
+    const __m256d rx2 = _mm256_add_pd(_mm256_sub_pd(rx0, di2), vG3_2);
+    const __m256d ry2 = _mm256_add_pd(_mm256_sub_pd(ry0, dj2), vG3_2);
+    const __m256d rz2 = _mm256_add_pd(_mm256_sub_pd(rz0, dk2), vG3_2);
+
+    const __m256d rx3 = _mm256_add_pd(_mm256_sub_pd(rx0, vOne), vG3_3);
+    const __m256d ry3 = _mm256_add_pd(_mm256_sub_pd(ry0, vOne), vG3_3);
+    const __m256d rz3 = _mm256_add_pd(_mm256_sub_pd(rz0, vOne), vG3_3);
+
+    const int xy = _mm256_movemask_pd(mxy);
+    const int yz = _mm256_movemask_pd(myz);
+    const int xz = _mm256_movemask_pd(mxz);
+    const int i1b = xy & xz;
+    const int j1b = (~xy) & yz;
+    const int k1b = (~xz) & (~yz);
+    const int i2b = xy | xz;
+    const int j2b = (~xy) | yz;
+    const int k2b = (~xz) | (~yz);
+
+    const __m128i vMaskFF = _mm_set1_epi32(0xff);
+    alignas(16) int ia[4], ja[4], ka[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(ia), _mm_and_si128(vi, vMaskFF));
+    _mm_store_si128(reinterpret_cast<__m128i *>(ja), _mm_and_si128(vj, vMaskFF));
+    _mm_store_si128(reinterpret_cast<__m128i *>(ka), _mm_and_si128(vk, vMaskFF));
+
+    const auto *pTab = perm.data();
+    const auto *pMod = permMod12.data();
+    std::uint32_t g0Pack = 0, g1Pack = 0, g2Pack = 0, g3Pack = 0;
+    for (int lane = 0; lane < 4; ++lane) {
+        const int iVal = ia[lane];
+        const int jVal = ja[lane];
+        const int kVal = ka[lane];
+        const int pk0 = pTab[kVal];
+        const int pk1 = pTab[kVal + 1];
+        const std::uint32_t g0 = pMod[iVal + pTab[jVal + pk0]];
+        const std::uint32_t g1 = pMod[iVal + ((i1b >> lane) & 1) +
+                                      pTab[jVal + ((j1b >> lane) & 1) +
+                                           (((k1b >> lane) & 1) ? pk1 : pk0)]];
+        const std::uint32_t g2 = pMod[iVal + ((i2b >> lane) & 1) +
+                                      pTab[jVal + ((j2b >> lane) & 1) +
+                                           (((k2b >> lane) & 1) ? pk1 : pk0)]];
+        const std::uint32_t g3 = pMod[iVal + 1 + pTab[jVal + 1 + pk1]];
+        const int shift = lane * 8;
+        g0Pack |= g0 << shift;
+        g1Pack |= g1 << shift;
+        g2Pack |= g2 << shift;
+        g3Pack |= g3 << shift;
+    }
+
+    // Single-instruction in-register gradient table lookup for all 16 (4x4)
+    // corner indices using vpshufb, then exact int8->int32->double widening.
+    const __m128i vgAll = _mm_setr_epi32(
+        static_cast<int>(g0Pack), static_cast<int>(g1Pack),
+        static_cast<int>(g2Pack), static_cast<int>(g3Pack));
+    const __m128i kGradX8 = _mm_setr_epi8(
+        1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 0, 0, 0, 0);
+    const __m128i kGradY8 = _mm_setr_epi8(
+        1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 0, 0, 0, 0);
+    const __m128i kGradZ8 = _mm_setr_epi8(
+        0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 0, 0, 0);
+    const __m128i bxAll = _mm_shuffle_epi8(kGradX8, vgAll);
+    const __m128i byAll = _mm_shuffle_epi8(kGradY8, vgAll);
+    const __m128i bzAll = _mm_shuffle_epi8(kGradZ8, vgAll);
+
+    auto corner = [&](__m256d rx, __m256d ry, __m256d rz,
+                      __m128i bx, __m128i by, __m128i bz) {
+        const __m256d t = _mm256_sub_pd(
+            _mm256_sub_pd(_mm256_sub_pd(v06, _mm256_mul_pd(rx, rx)),
+                          _mm256_mul_pd(ry, ry)),
+            _mm256_mul_pd(rz, rz));
+        const __m256d tsq = _mm256_mul_pd(t, t);
+        const __m256d t4 = _mm256_mul_pd(tsq, tsq);
+        const __m256d gx = _mm256_cvtepi32_pd(_mm_cvtepi8_epi32(bx));
+        const __m256d gy = _mm256_cvtepi32_pd(_mm_cvtepi8_epi32(by));
+        const __m256d gz = _mm256_cvtepi32_pd(_mm_cvtepi8_epi32(bz));
+        const __m256d dp = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(gx, rx), _mm256_mul_pd(gy, ry)),
+            _mm256_mul_pd(gz, rz));
+        const __m256d mask = _mm256_cmp_pd(t, vZero, _CMP_LT_OQ);
+        return _mm256_andnot_pd(mask, _mm256_mul_pd(t4, dp));
+    };
+
+    const __m256d n0 = corner(rx0, ry0, rz0, bxAll, byAll, bzAll);
+    const __m256d n1 = corner(rx1, ry1, rz1,
+                              _mm_srli_si128(bxAll, 4),
+                              _mm_srli_si128(byAll, 4),
+                              _mm_srli_si128(bzAll, 4));
+    const __m256d n2 = corner(rx2, ry2, rz2,
+                              _mm_srli_si128(bxAll, 8),
+                              _mm_srli_si128(byAll, 8),
+                              _mm_srli_si128(bzAll, 8));
+    const __m256d n3 = corner(rx3, ry3, rz3,
+                              _mm_srli_si128(bxAll, 12),
+                              _mm_srli_si128(byAll, 12),
+                              _mm_srli_si128(bzAll, 12));
+
+    const __m256d sum = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(n0, n1), n2), n3);
+    return _mm256_mul_pd(_mm256_set1_pd(32.696434), sum);
+}
+
+__m256d SimplexNoise::Noise3DFBM4vVec(__m256d vx, __m256d vy, __m256d vz,
+                                      int nOctaves, double deltaAmp,
+                                      double deltaWLen) const {
+    return Noise3DFBMInitialAmp4vVec(vx, vy, vz, nOctaves, deltaAmp, deltaWLen,
+                                     0.5);
+}
+
+__m256d SimplexNoise::Noise3DFBMInitialAmp4vVec(__m256d vx, __m256d vy,
+                                                __m256d vz, int nOctaves,
+                                                double deltaAmp,
+                                                double deltaWLen,
+                                                double initialAmp) const {
+    __m256d sum = _mm256_setzero_pd();
+    double amp = initialAmp;
+    const __m256d vWLen = _mm256_set1_pd(deltaWLen);
+    for (int i = 0; i < nOctaves; ++i) {
+        const __m256d sample = Noise4xVec(vx, vy, vz);
+        sum = _mm256_add_pd(sum, _mm256_mul_pd(sample, _mm256_set1_pd(amp)));
+        amp *= deltaAmp;
+        vx = _mm256_mul_pd(vx, vWLen);
+        vy = _mm256_mul_pd(vy, vWLen);
+        vz = _mm256_mul_pd(vz, vWLen);
+    }
+    return sum;
+}
+
+void SimplexNoise::RidgedAndFBM3D4vVec(__m256d vx, __m256d vy, __m256d vz,
+                                       int nOctaves, double ridgedDeltaAmp,
+                                       double ridgedInitialAmp,
+                                       double fbmDeltaAmp, double fbmInitialAmp,
+                                       double deltaWLen, __m256d &outRidged,
+                                       __m256d &outFbm) const {
+    __m256d ridged = _mm256_setzero_pd();
+    __m256d fbm = _mm256_setzero_pd();
+    double ridgedAmp = ridgedInitialAmp;
+    double fbmAmp = fbmInitialAmp;
+    const __m256d vWLen = _mm256_set1_pd(deltaWLen);
+    const __m256d vAbsMask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffLL));
+    for (int i = 0; i < nOctaves; ++i) {
+        const __m256d sample = Noise4xVec(vx, vy, vz);
+        ridged = _mm256_add_pd(
+            ridged,
+            _mm256_and_pd(_mm256_mul_pd(sample, _mm256_set1_pd(ridgedAmp)), vAbsMask));
+        fbm = _mm256_add_pd(fbm, _mm256_mul_pd(sample, _mm256_set1_pd(fbmAmp)));
+        ridgedAmp *= ridgedDeltaAmp;
+        fbmAmp *= fbmDeltaAmp;
+        vx = _mm256_mul_pd(vx, vWLen);
+        vy = _mm256_mul_pd(vy, vWLen);
+        vz = _mm256_mul_pd(vz, vWLen);
+    }
+    outRidged = ridged;
+    outFbm = fbm;
+}
+#elif defined(DSP_HAS_WASM_SIMD)
+v128_t SimplexNoise::Noise2xVec(v128_t vx, v128_t vy, v128_t vz) const {
+    const v128_t vF3 = wasm_f64x2_splat(F3);
+    const v128_t vG3 = wasm_f64x2_splat(G3);
+    const v128_t vG3_2 = wasm_f64x2_splat(G3_2);
+    const v128_t vG3_3 = wasm_f64x2_splat(G3_3);
+    const v128_t vOne = wasm_f64x2_splat(1.0);
+    const v128_t vZero = wasm_f64x2_splat(0.0);
+    const v128_t v06 = wasm_f64x2_splat(0.6);
+
+    const v128_t vs = wasm_f64x2_mul(wasm_f64x2_add(wasm_f64x2_add(vx, vy), vz), vF3);
+
+    const v128_t di = wasm_f64x2_floor(wasm_f64x2_add(vx, vs));
+    const v128_t dj = wasm_f64x2_floor(wasm_f64x2_add(vy, vs));
+    const v128_t dk = wasm_f64x2_floor(wasm_f64x2_add(vz, vs));
+
+    const v128_t vi = wasm_i32x4_trunc_sat_f64x2_zero(di);
+    const v128_t vj = wasm_i32x4_trunc_sat_f64x2_zero(dj);
+    const v128_t vk = wasm_i32x4_trunc_sat_f64x2_zero(dk);
+
+    const v128_t vijk = wasm_i32x4_add(wasm_i32x4_add(vi, vj), vk);
+    const v128_t vt = wasm_f64x2_mul(wasm_f64x2_convert_low_i32x4(vijk), vG3);
+
+    const v128_t rx0 = wasm_f64x2_sub(vx, wasm_f64x2_sub(di, vt));
+    const v128_t ry0 = wasm_f64x2_sub(vy, wasm_f64x2_sub(dj, vt));
+    const v128_t rz0 = wasm_f64x2_sub(vz, wasm_f64x2_sub(dk, vt));
+
+    const v128_t mxy = wasm_f64x2_ge(rx0, ry0);
+    const v128_t myz = wasm_f64x2_ge(ry0, rz0);
+    const v128_t mxz = wasm_f64x2_ge(rx0, rz0);
+
+    // Note: wasm_v128_andnot(a, b) computes (a & ~b).
+    const v128_t di1 = wasm_v128_and(wasm_v128_and(mxy, mxz), vOne);
+    const v128_t dj1 = wasm_v128_and(wasm_v128_andnot(myz, mxy), vOne);
+    const v128_t dk1 = wasm_v128_andnot(vOne, wasm_v128_or(mxz, myz));
+    const v128_t di2 = wasm_v128_and(wasm_v128_or(mxy, mxz), vOne);
+    const v128_t dj2 = wasm_v128_andnot(vOne, wasm_v128_andnot(mxy, myz));
+    const v128_t dk2 = wasm_v128_andnot(vOne, wasm_v128_and(mxz, myz));
+
+    const v128_t rx1 = wasm_f64x2_add(wasm_f64x2_sub(rx0, di1), vG3);
+    const v128_t ry1 = wasm_f64x2_add(wasm_f64x2_sub(ry0, dj1), vG3);
+    const v128_t rz1 = wasm_f64x2_add(wasm_f64x2_sub(rz0, dk1), vG3);
+
+    const v128_t rx2 = wasm_f64x2_add(wasm_f64x2_sub(rx0, di2), vG3_2);
+    const v128_t ry2 = wasm_f64x2_add(wasm_f64x2_sub(ry0, dj2), vG3_2);
+    const v128_t rz2 = wasm_f64x2_add(wasm_f64x2_sub(rz0, dk2), vG3_2);
+
+    const v128_t rx3 = wasm_f64x2_add(wasm_f64x2_sub(rx0, vOne), vG3_3);
+    const v128_t ry3 = wasm_f64x2_add(wasm_f64x2_sub(ry0, vOne), vG3_3);
+    const v128_t rz3 = wasm_f64x2_add(wasm_f64x2_sub(rz0, vOne), vG3_3);
+
+    const int xy = wasm_i64x2_bitmask(mxy);
+    const int yz = wasm_i64x2_bitmask(myz);
+    const int xz = wasm_i64x2_bitmask(mxz);
+    const int i1b = xy & xz;
+    const int j1b = (~xy) & yz;
+    const int k1b = (~xz) & (~yz);
+    const int i2b = xy | xz;
+    const int j2b = (~xy) | yz;
+    const int k2b = (~xz) | (~yz);
+
+    const int ia0 = wasm_i32x4_extract_lane(vi, 0) & 0xff;
+    const int ia1 = wasm_i32x4_extract_lane(vi, 1) & 0xff;
+    const int ja0 = wasm_i32x4_extract_lane(vj, 0) & 0xff;
+    const int ja1 = wasm_i32x4_extract_lane(vj, 1) & 0xff;
+    const int ka0 = wasm_i32x4_extract_lane(vk, 0) & 0xff;
+    const int ka1 = wasm_i32x4_extract_lane(vk, 1) & 0xff;
+
+    const auto *pTab = perm.data();
+    const auto *pMod = permMod12.data();
+    const int pk0_0 = pTab[ka0];
+    const int pk0_1 = pTab[ka0 + 1];
+    const int pk1_0 = pTab[ka1];
+    const int pk1_1 = pTab[ka1 + 1];
+    const int g0_0 = pMod[ia0 + pTab[ja0 + pk0_0]];
+    const int g0_1 = pMod[ia1 + pTab[ja1 + pk1_0]];
+    const int g1_0 = pMod[ia0 + (i1b & 1) + pTab[ja0 + (j1b & 1) + ((k1b & 1) ? pk0_1 : pk0_0)]];
+    const int g1_1 = pMod[ia1 + ((i1b >> 1) & 1) + pTab[ja1 + ((j1b >> 1) & 1) + (((k1b >> 1) & 1) ? pk1_1 : pk1_0)]];
+    const int g2_0 = pMod[ia0 + (i2b & 1) + pTab[ja0 + (j2b & 1) + ((k2b & 1) ? pk0_1 : pk0_0)]];
+    const int g2_1 = pMod[ia1 + ((i2b >> 1) & 1) + pTab[ja1 + ((j2b >> 1) & 1) + (((k2b >> 1) & 1) ? pk1_1 : pk1_0)]];
+    const int g3_0 = pMod[ia0 + 1 + pTab[ja0 + 1 + pk0_1]];
+    const int g3_1 = pMod[ia1 + 1 + pTab[ja1 + 1 + pk1_1]];
+
+    const v128_t vgAll = wasm_i8x16_make(
+        static_cast<std::int8_t>(g0_0), static_cast<std::int8_t>(g0_1),
+        static_cast<std::int8_t>(g1_0), static_cast<std::int8_t>(g1_1),
+        static_cast<std::int8_t>(g2_0), static_cast<std::int8_t>(g2_1),
+        static_cast<std::int8_t>(g3_0), static_cast<std::int8_t>(g3_1),
+        0, 0, 0, 0, 0, 0, 0, 0);
+    const v128_t kGradX8 = wasm_i8x16_const(1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 0, 0, 0, 0);
+    const v128_t kGradY8 = wasm_i8x16_const(1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 0, 0, 0, 0);
+    const v128_t kGradZ8 = wasm_i8x16_const(0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 0, 0, 0);
+    const v128_t bx16 = wasm_i16x8_extend_low_i8x16(wasm_i8x16_swizzle(kGradX8, vgAll));
+    const v128_t by16 = wasm_i16x8_extend_low_i8x16(wasm_i8x16_swizzle(kGradY8, vgAll));
+    const v128_t bz16 = wasm_i16x8_extend_low_i8x16(wasm_i8x16_swizzle(kGradZ8, vgAll));
+    const v128_t bx01 = wasm_i32x4_extend_low_i16x8(bx16);
+    const v128_t by01 = wasm_i32x4_extend_low_i16x8(by16);
+    const v128_t bz01 = wasm_i32x4_extend_low_i16x8(bz16);
+    const v128_t bx23 = wasm_i32x4_extend_high_i16x8(bx16);
+    const v128_t by23 = wasm_i32x4_extend_high_i16x8(by16);
+    const v128_t bz23 = wasm_i32x4_extend_high_i16x8(bz16);
+
+    auto corner = [&](v128_t rx, v128_t ry, v128_t rz,
+                      v128_t ix, v128_t iy, v128_t iz) {
+        const v128_t t = wasm_f64x2_sub(
+            wasm_f64x2_sub(wasm_f64x2_sub(v06, wasm_f64x2_mul(rx, rx)),
+                           wasm_f64x2_mul(ry, ry)),
+            wasm_f64x2_mul(rz, rz));
+        const v128_t tsq = wasm_f64x2_mul(t, t);
+        const v128_t t4 = wasm_f64x2_mul(tsq, tsq);
+        const v128_t gx = wasm_f64x2_convert_low_i32x4(ix);
+        const v128_t gy = wasm_f64x2_convert_low_i32x4(iy);
+        const v128_t gz = wasm_f64x2_convert_low_i32x4(iz);
+        const v128_t dp = wasm_f64x2_add(
+            wasm_f64x2_add(wasm_f64x2_mul(gx, rx), wasm_f64x2_mul(gy, ry)),
+            wasm_f64x2_mul(gz, rz));
+        const v128_t mask = wasm_f64x2_lt(t, vZero);
+        return wasm_v128_andnot(wasm_f64x2_mul(t4, dp), mask);
+    };
+
+    const v128_t n0 = corner(rx0, ry0, rz0, bx01, by01, bz01);
+    const v128_t n1 = corner(rx1, ry1, rz1,
+                             wasm_i32x4_shuffle(bx01, bx01, 2, 3, 2, 3),
+                             wasm_i32x4_shuffle(by01, by01, 2, 3, 2, 3),
+                             wasm_i32x4_shuffle(bz01, bz01, 2, 3, 2, 3));
+    const v128_t n2 = corner(rx2, ry2, rz2, bx23, by23, bz23);
+    const v128_t n3 = corner(rx3, ry3, rz3,
+                             wasm_i32x4_shuffle(bx23, bx23, 2, 3, 2, 3),
+                             wasm_i32x4_shuffle(by23, by23, 2, 3, 2, 3),
+                             wasm_i32x4_shuffle(bz23, bz23, 2, 3, 2, 3));
+
+    const v128_t sum = wasm_f64x2_add(wasm_f64x2_add(wasm_f64x2_add(n0, n1), n2), n3);
+    return wasm_f64x2_mul(wasm_f64x2_splat(32.696434), sum);
+}
+
+v128_t SimplexNoise::Noise3DFBM2vVec(v128_t vx, v128_t vy, v128_t vz,
+                                     int nOctaves, double deltaAmp,
+                                     double deltaWLen) const {
+    return Noise3DFBMInitialAmp2vVec(vx, vy, vz, nOctaves, deltaAmp, deltaWLen,
+                                     0.5);
+}
+
+v128_t SimplexNoise::Noise3DFBMInitialAmp2vVec(v128_t vx, v128_t vy, v128_t vz,
+                                               int nOctaves, double deltaAmp,
+                                               double deltaWLen,
+                                               double initialAmp) const {
+    v128_t sum = wasm_f64x2_splat(0.0);
+    double amp = initialAmp;
+    const v128_t vWLen = wasm_f64x2_splat(deltaWLen);
+    for (int i = 0; i < nOctaves; ++i) {
+        const v128_t sample = Noise2xVec(vx, vy, vz);
+        sum = wasm_f64x2_add(sum, wasm_f64x2_mul(sample, wasm_f64x2_splat(amp)));
+        amp *= deltaAmp;
+        vx = wasm_f64x2_mul(vx, vWLen);
+        vy = wasm_f64x2_mul(vy, vWLen);
+        vz = wasm_f64x2_mul(vz, vWLen);
+    }
+    return sum;
+}
+
+void SimplexNoise::RidgedAndFBM3D2vVec(v128_t vx, v128_t vy, v128_t vz,
+                                       int nOctaves, double ridgedDeltaAmp,
+                                       double ridgedInitialAmp,
+                                       double fbmDeltaAmp, double fbmInitialAmp,
+                                       double deltaWLen, v128_t &outRidged,
+                                       v128_t &outFbm) const {
+    v128_t ridged = wasm_f64x2_splat(0.0);
+    v128_t fbm = wasm_f64x2_splat(0.0);
+    double ridgedAmp = ridgedInitialAmp;
+    double fbmAmp = fbmInitialAmp;
+    const v128_t vWLen = wasm_f64x2_splat(deltaWLen);
+    for (int i = 0; i < nOctaves; ++i) {
+        const v128_t sample = Noise2xVec(vx, vy, vz);
+        ridged = wasm_f64x2_add(
+            ridged,
+            wasm_f64x2_abs(wasm_f64x2_mul(sample, wasm_f64x2_splat(ridgedAmp))));
+        fbm = wasm_f64x2_add(fbm, wasm_f64x2_mul(sample, wasm_f64x2_splat(fbmAmp)));
+        ridgedAmp *= ridgedDeltaAmp;
+        fbmAmp *= fbmDeltaAmp;
+        vx = wasm_f64x2_mul(vx, vWLen);
+        vy = wasm_f64x2_mul(vy, vWLen);
+        vz = wasm_f64x2_mul(vz, vWLen);
+    }
+    outRidged = ridged;
+    outFbm = fbm;
+}
+#endif
+
+void SimplexNoise::Noise4x(const double x[4], const double y[4],
+                           const double z[4], double out[4]) const {
+#if defined(DSP_HAS_AVX2)
+    const __m256d res = Noise4xVec(_mm256_loadu_pd(x), _mm256_loadu_pd(y),
+                                   _mm256_loadu_pd(z));
+    _mm256_storeu_pd(out, res);
+#elif defined(DSP_HAS_WASM_SIMD)
+    wasm_v128_store(out, Noise2xVec(wasm_v128_load(x), wasm_v128_load(y),
+                                    wasm_v128_load(z)));
+    wasm_v128_store(out + 2, Noise2xVec(wasm_v128_load(x + 2), wasm_v128_load(y + 2),
+                                        wasm_v128_load(z + 2)));
+#else
+    Noise2x(x[0], y[0], z[0], x[1], y[1], z[1], out[0], out[1]);
+    Noise2x(x[2], y[2], z[2], x[3], y[3], z[3], out[2], out[3]);
+#endif
+}
+
 void SimplexNoise::Noise2x(double x0, double y0, double z0,
                            double x1, double y1, double z1,
                            double &out0, double &out1) const {
-#if defined(DSP_HAS_SSE2)
+#if defined(DSP_HAS_WASM_SIMD)
+    const v128_t res = Noise2xVec(wasm_f64x2_make(x0, x1),
+                                  wasm_f64x2_make(y0, y1),
+                                  wasm_f64x2_make(z0, z1));
+    out0 = wasm_f64x2_extract_lane(res, 0);
+    out1 = wasm_f64x2_extract_lane(res, 1);
+#elif defined(DSP_HAS_SSE2)
     const __m128d vx = _mm_set_pd(x1, x0);
     const __m128d vy = _mm_set_pd(y1, y0);
     const __m128d vz = _mm_set_pd(z1, z0);
@@ -363,6 +782,14 @@ void SimplexNoise::Noise2x(double x0, double y0, double z0,
 
     const __m128d vs = _mm_mul_pd(_mm_add_pd(_mm_add_pd(vx, vy), vz), vF3);
 
+#if defined(DSP_HAS_AVX2)
+    const __m128d di = _mm_floor_pd(_mm_add_pd(vx, vs));
+    const __m128d dj = _mm_floor_pd(_mm_add_pd(vy, vs));
+    const __m128d dk = _mm_floor_pd(_mm_add_pd(vz, vs));
+    const __m128i vi = _mm_cvttpd_epi32(di);
+    const __m128i vj = _mm_cvttpd_epi32(dj);
+    const __m128i vk = _mm_cvttpd_epi32(dk);
+#else
     auto floor2 = [&](__m128d v, __m128i &outInt, __m128d &outDbl) {
         const __m128i ti = _mm_cvttpd_epi32(v);
         const __m128d td = _mm_cvtepi32_pd(ti);
@@ -378,6 +805,7 @@ void SimplexNoise::Noise2x(double x0, double y0, double z0,
     floor2(_mm_add_pd(vx, vs), vi, di);
     floor2(_mm_add_pd(vy, vs), vj, dj);
     floor2(_mm_add_pd(vz, vs), vk, dk);
+#endif
 
     const __m128i vijk = _mm_add_epi32(_mm_add_epi32(vi, vj), vk);
     const __m128d vt = _mm_mul_pd(_mm_cvtepi32_pd(vijk), vG3);
@@ -441,6 +869,60 @@ void SimplexNoise::Noise2x(double x0, double y0, double z0,
     const int g3_0 = pMod[ia0 + 1 + pTab[ja0 + 1 + pk0_1]];
     const int g3_1 = pMod[ia1 + 1 + pTab[ja1 + 1 + pk1_1]];
 
+#if defined(DSP_HAS_AVX2)
+    const std::uint32_t g01 =
+        static_cast<std::uint32_t>(g0_0) |
+        (static_cast<std::uint32_t>(g0_1) << 8) |
+        (static_cast<std::uint32_t>(g1_0) << 16) |
+        (static_cast<std::uint32_t>(g1_1) << 24);
+    const std::uint32_t g23 =
+        static_cast<std::uint32_t>(g2_0) |
+        (static_cast<std::uint32_t>(g2_1) << 8) |
+        (static_cast<std::uint32_t>(g3_0) << 16) |
+        (static_cast<std::uint32_t>(g3_1) << 24);
+    const __m128i vgAll = _mm_setr_epi32(
+        static_cast<int>(g01), static_cast<int>(g23), 0, 0);
+    const __m128i kGradX8 = _mm_setr_epi8(
+        1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 0, 0, 0, 0);
+    const __m128i kGradY8 = _mm_setr_epi8(
+        1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 0, 0, 0, 0);
+    const __m128i kGradZ8 = _mm_setr_epi8(
+        0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 0, 0, 0);
+    const __m128i bxAll = _mm_shuffle_epi8(kGradX8, vgAll);
+    const __m128i byAll = _mm_shuffle_epi8(kGradY8, vgAll);
+    const __m128i bzAll = _mm_shuffle_epi8(kGradZ8, vgAll);
+
+    auto corner = [&](__m128d rx, __m128d ry, __m128d rz,
+                      __m128i bx, __m128i by, __m128i bz) {
+        const __m128d t = _mm_sub_pd(
+            _mm_sub_pd(_mm_sub_pd(v06, _mm_mul_pd(rx, rx)), _mm_mul_pd(ry, ry)),
+            _mm_mul_pd(rz, rz));
+        const __m128d tsq = _mm_mul_pd(t, t);
+        const __m128d t4 = _mm_mul_pd(tsq, tsq);
+        const __m128d gx = _mm_cvtepi32_pd(_mm_cvtepi8_epi32(bx));
+        const __m128d gy = _mm_cvtepi32_pd(_mm_cvtepi8_epi32(by));
+        const __m128d gz = _mm_cvtepi32_pd(_mm_cvtepi8_epi32(bz));
+        const __m128d dp = _mm_add_pd(
+            _mm_add_pd(_mm_mul_pd(gx, rx), _mm_mul_pd(gy, ry)),
+            _mm_mul_pd(gz, rz));
+        const __m128d mask = _mm_cmplt_pd(t, vZero);
+        return _mm_andnot_pd(mask, _mm_mul_pd(t4, dp));
+    };
+
+    const __m128d n0 = corner(rx0, ry0, rz0, bxAll, byAll, bzAll);
+    const __m128d n1 = corner(rx1, ry1, rz1,
+                              _mm_srli_si128(bxAll, 2),
+                              _mm_srli_si128(byAll, 2),
+                              _mm_srli_si128(bzAll, 2));
+    const __m128d n2 = corner(rx2, ry2, rz2,
+                              _mm_srli_si128(bxAll, 4),
+                              _mm_srli_si128(byAll, 4),
+                              _mm_srli_si128(bzAll, 4));
+    const __m128d n3 = corner(rx3, ry3, rz3,
+                              _mm_srli_si128(bxAll, 6),
+                              _mm_srli_si128(byAll, 6),
+                              _mm_srli_si128(bzAll, 6));
+#else
     static constexpr std::array<double, 12> kGrad3X = {
         1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0
     };
@@ -471,6 +953,7 @@ void SimplexNoise::Noise2x(double x0, double y0, double z0,
     const __m128d n1 = corner(rx1, ry1, rz1, g1_0, g1_1);
     const __m128d n2 = corner(rx2, ry2, rz2, g2_0, g2_1);
     const __m128d n3 = corner(rx3, ry3, rz3, g3_0, g3_1);
+#endif
 
     const __m128d sum = _mm_add_pd(_mm_add_pd(_mm_add_pd(n0, n1), n2), n3);
     const __m128d res = _mm_mul_pd(_mm_set1_pd(32.696434), sum);
@@ -591,6 +1074,35 @@ double SimplexNoise::Noise3DFBMInitialAmp(double x, double y, double z,
     double num = 0.0;
     double num2 = initialAmp;
     int i = 0;
+#if defined(DSP_HAS_AVX2)
+    for (; i + 3 < nOctaves; i += 4) {
+        const double x1 = x * deltaWLen;
+        const double y1 = y * deltaWLen;
+        const double z1 = z * deltaWLen;
+        const double x2 = x1 * deltaWLen;
+        const double y2 = y1 * deltaWLen;
+        const double z2 = z1 * deltaWLen;
+        const double x3 = x2 * deltaWLen;
+        const double y3 = y2 * deltaWLen;
+        const double z3 = z2 * deltaWLen;
+        alignas(32) double s[4];
+        _mm256_store_pd(
+            s, Noise4xVec(_mm256_setr_pd(x, x1, x2, x3),
+                          _mm256_setr_pd(y, y1, y2, y3),
+                          _mm256_setr_pd(z, z1, z2, z3)));
+        num += s[0] * num2;
+        num2 *= deltaAmp;
+        num += s[1] * num2;
+        num2 *= deltaAmp;
+        num += s[2] * num2;
+        num2 *= deltaAmp;
+        num += s[3] * num2;
+        num2 *= deltaAmp;
+        x = x3 * deltaWLen;
+        y = y3 * deltaWLen;
+        z = z3 * deltaWLen;
+    }
+#endif
     for (; i + 1 < nOctaves; i += 2) {
         const double x1 = x * deltaWLen;
         const double y1 = y * deltaWLen;
@@ -617,6 +1129,35 @@ double SimplexNoise::RidgedNoise(double x, double y, double z, int nOctaves,
     double num = 0.0;
     double num2 = initialAmp;
     int i = 0;
+#if defined(DSP_HAS_AVX2)
+    for (; i + 3 < nOctaves; i += 4) {
+        const double x1 = x * deltaWLen;
+        const double y1 = y * deltaWLen;
+        const double z1 = z * deltaWLen;
+        const double x2 = x1 * deltaWLen;
+        const double y2 = y1 * deltaWLen;
+        const double z2 = z1 * deltaWLen;
+        const double x3 = x2 * deltaWLen;
+        const double y3 = y2 * deltaWLen;
+        const double z3 = z2 * deltaWLen;
+        alignas(32) double s[4];
+        _mm256_store_pd(
+            s, Noise4xVec(_mm256_setr_pd(x, x1, x2, x3),
+                          _mm256_setr_pd(y, y1, y2, y3),
+                          _mm256_setr_pd(z, z1, z2, z3)));
+        num += std::abs(s[0] * num2);
+        num2 *= deltaAmp;
+        num += std::abs(s[1] * num2);
+        num2 *= deltaAmp;
+        num += std::abs(s[2] * num2);
+        num2 *= deltaAmp;
+        num += std::abs(s[3] * num2);
+        num2 *= deltaAmp;
+        x = x3 * deltaWLen;
+        y = y3 * deltaWLen;
+        z = z3 * deltaWLen;
+    }
+#endif
     for (; i + 1 < nOctaves; i += 2) {
         const double x1 = x * deltaWLen;
         const double y1 = y * deltaWLen;
@@ -647,6 +1188,33 @@ std::pair<double, double> SimplexNoise::RidgedAndFBM3D(
     double ridgedAmp = ridgedInitialAmp;
     double fbmAmp = fbmInitialAmp;
     int i = 0;
+#if defined(DSP_HAS_AVX2)
+    for (; i + 3 < nOctaves; i += 4) {
+        const double x1 = x * deltaWLen;
+        const double y1 = y * deltaWLen;
+        const double z1 = z * deltaWLen;
+        const double x2 = x1 * deltaWLen;
+        const double y2 = y1 * deltaWLen;
+        const double z2 = z1 * deltaWLen;
+        const double x3 = x2 * deltaWLen;
+        const double y3 = y2 * deltaWLen;
+        const double z3 = z2 * deltaWLen;
+        alignas(32) double s[4];
+        _mm256_store_pd(
+            s, Noise4xVec(_mm256_setr_pd(x, x1, x2, x3),
+                          _mm256_setr_pd(y, y1, y2, y3),
+                          _mm256_setr_pd(z, z1, z2, z3)));
+        for (int k = 0; k < 4; ++k) {
+            ridged += std::abs(s[k] * ridgedAmp);
+            fbm += s[k] * fbmAmp;
+            ridgedAmp *= ridgedDeltaAmp;
+            fbmAmp *= fbmDeltaAmp;
+        }
+        x = x3 * deltaWLen;
+        y = y3 * deltaWLen;
+        z = z3 * deltaWLen;
+    }
+#endif
     for (; i + 1 < nOctaves; i += 2) {
         const double x1 = x * deltaWLen;
         const double y1 = y * deltaWLen;

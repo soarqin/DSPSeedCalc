@@ -65,6 +65,10 @@ public:
                           double modX, double modY);
     void endLazyTerrain();
     [[nodiscard]] float queryHeight(Vector3 value);
+    // Evaluates queryHeight for a batch of positions, coalescing all unique
+    // missing lazy-terrain vertices into one SIMD-friendly evaluation pass.
+    void queryHeightsBatch(const Vector3 *positions, float *outHeights,
+                           std::size_t count);
     // Deliberately empty. The reference clears vegetable cells under a vein
     // node, which affects neither queryHeight nor the water rejection test, so
     // there is nothing for the amount summary to track. The call is kept at its
@@ -73,6 +77,12 @@ public:
 
 private:
     void ensureLazyHeights(const int *indices, std::size_t count);
+    std::size_t collectHeightWindow(Vector3 value, int *weightedIndices,
+                                    float *weightedDistances, int *missing,
+                                    std::size_t &missingCount);
+    [[nodiscard]] float computeWeightedHeight(const int *weightedIndices,
+                                              const float *weightedDistances,
+                                              std::size_t weightedCount) const;
     [[nodiscard]] int trans(float value, int precision) const;
 
     int precisionValue;
